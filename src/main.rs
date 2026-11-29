@@ -32867,6 +32867,7 @@ unsafe fn updater_apply(new_path: &str, target: &str, parent_pid: u32) {
 // 存储自己写（不引 SQLite）：1M 文件约 40~60MB，检索一次几十毫秒，exe 体积不变。
 
 const IDX_MAGIC: &[u8; 8] = b"PIGOIDX2";
+const IDX_MAGIC3: &[u8; 8] = b"PIGOIDX3";
 /// `is_dir` 的最高位兼作墓碑：实时补丁只追加新条目 + 标记旧条目删除，
 /// 不再整份复制 60MB 索引（Everything 式的增量）。检索/序列化都跳过墓碑。
 pub const IDX_DEAD: u8 = 0x80;
@@ -33207,7 +33208,7 @@ pub fn idx_save(idx: &FileIdx) -> std::io::Result<()> {
     let tmp = format!("{path}.tmp");
     {
         let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(IDX_MAGIC)?;
+        f.write_all(IDX_MAGIC3)?;
         f.write_all(&ndirs.to_le_bytes())?;
         f.write_all(&(idx.live_len() as u32).to_le_bytes())?;
         f.write_all(&(idx.names.len() as u32).to_le_bytes())?;
@@ -33275,6 +33276,27 @@ pub fn idx_save(idx: &FileIdx) -> std::io::Result<()> {
                 f.write_all(&idx.full_len[i].to_le_bytes())?;
             }
         }
+        // v3 追加块：小写名 arena + 偏移数组 + 目录小写（mmap 读路径直接用）
+        f.write_all(&(idx.names_lc.len() as u32).to_le_bytes())?;
+        f.write_all(&idx.names_lc)?;
+        for i in 0..idx.len() {
+            if idx.is_live(i) {
+                f.write_all(&idx.name_lc_off[i].to_le_bytes())?;
+            }
+        }
+        for i in 0..idx.len() {
+            if idx.is_live(i) {
+                f.write_all(&idx.name_lc_len[i].to_le_bytes())?;
+            }
+        }
+        for d in 0..idx.dirs.len() {
+            if remap[d] == u32::MAX {
+                continue;
+            }
+            let lc = idx.dirs_lc[d].as_bytes();
+            f.write_all(&(lc.len() as u32).to_le_bytes())?;
+            f.write_all(lc)?;
+        }
     }
     std::fs::rename(&tmp, &path)
 }
@@ -33290,9 +33312,10 @@ fn rd_u32(b: &[u8], p: &mut usize) -> std::io::Result<u32> {
 
 pub fn idx_load() -> Option<FileIdx> {
     let b = std::fs::read(idx_path()).ok()?;
-    if b.len() < 20 || &b[0..8] != IDX_MAGIC {
+    if b.len() < 20 || (&b[0..8] != IDX_MAGIC && &b[0..8] != IDX_MAGIC3) {
         return None;
     }
+    let is_v3 = &b[0..8] == IDX_MAGIC3;
     let mut p = 8usize;
     let ndirs = rd_u32(&b, &mut p).ok()? as usize;
     let nent = rd_u32(&b, &mut p).ok()? as usize;
@@ -33410,6 +33433,37 @@ pub fn idx_load() -> Option<FileIdx> {
         }
         idx.full_len.push(u16::from_le_bytes([b[p], b[p + 1]]));
         p += 2;
+    }
+    if is_v3 {
+        // 覆盖为落盘的小写副本（省去加载时对 88 万条做 to_lowercase；mmap 侧同样直接用）
+        let n_lc = rd_u32(&b, &mut p).ok()? as usize;
+        if p + n_lc + nent * 6 > b.len() {
+            return None;
+        }
+        idx.names_lc.clear();
+        idx.names_lc.extend_from_slice(&b[p..p + n_lc]);
+        p += n_lc;
+        idx.name_lc_off.clear();
+        for _ in 0..nent {
+            idx.name_lc_off.push(rd_u32(&b, &mut p).ok()?);
+        }
+        idx.name_lc_len.clear();
+        for _ in 0..nent {
+            if p + 2 > b.len() {
+                return None;
+            }
+            idx.name_lc_len.push(u16::from_le_bytes([b[p], b[p + 1]]));
+            p += 2;
+        }
+        idx.dirs_lc.clear();
+        for _ in 0..ndirs {
+            let l = rd_u32(&b, &mut p).ok()? as usize;
+            if p + l > b.len() {
+                return None;
+            }
+            idx.dirs_lc.push(String::from_utf8_lossy(&b[p..p + l]).to_string());
+            p += l;
+        }
     }
     Some(idx)
 }
