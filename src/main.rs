@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, AtomicU8, AtomicU32, Ordering};
 use std::time::Instant;
 
 use windows::core::PCWSTR;
@@ -284,6 +284,12 @@ const WM_APP_PVINFO: u32 = WM_APP + 78;
 /// 仅测试：打开当前结果的第 w 行预览
 const WM_APP_SRPREVIEW: u32 = WM_APP + 79;
 const WM_APP_SRTYPE: u32 = WM_APP + 81;
+const WM_APP_PVCOPY: u32 = WM_APP + 82;
+const WM_APP_SRMULTI: u32 = WM_APP + 86;
+/// 仅测试：直接设筛选（bit0-1 时间 / bit2-3 大小 / bit4-5 范围 / bit8 开面板）
+const WM_APP_SRFILTER: u32 = WM_APP + 87;
+/// 仅测试：筛选面板条目中心点（w = 组*16 + 值，999 = 清除筛选）
+const WM_APP_SRFRECT: u32 = WM_APP + 88;
 /// 仅测试：强制悬停到应用 w（外环展开），不注入真实鼠标
 const WM_APP_HOVERSIM: u32 = WM_APP + 75;
 /// 仅测试：网址条目的图标状态（w=app 下标；每位 3bit：has_host / cache / icon）
@@ -1083,13 +1089,28 @@ struct State {
     sr_caret: usize,
     sr_anchor: usize,
     sr_drag: bool,
-    /// 类型筛选：0=全部，其余见 SR_TYPES
-    sr_type: u8,
+    /// 类型筛选：SR_TYPES 下标，可多选（组内任一）；空 = 全部
+    sr_types: Vec<u8>,
     sr_type_open: bool,
     sr_type_hover: Option<usize>,
+    /// 面板被「固定」：进入过面板 / 点开过后，不再因鼠标滑出热区而关；点外面才关
+    sr_tpin: bool,
+    /// 筛选面板（时间/大小/范围）与取值；0 = 不限
+    sr_fopen: bool,
+    sr_fhover: Option<usize>,
+    sr_fpin: bool,
+    sr_ftime: u8,
+    sr_fsize: u8,
+    sr_fscope: u8,
     sr_hits: Vec<FileHit>,
     sr_rows: Vec<SrRow>,
+    /// 排序方式：0 相关度 / 1 时间 / 2 名称 / 3 大小 / 4 路径
     sr_sort: u8,
+    /// 排序方向：true = 降序（时间默认降序，其余默认升序）
+    sr_sort_dir: bool,
+    /// 多选（行号，升序）
+    sr_multi: Vec<usize>,
+    sr_ms_anchor: Option<usize>,
     /// 目录聚合里展开的目录（路径）；None = 全部折叠
     sr_dir_open: Option<String>,
     // ── 预览卡片（RLPreview）──
@@ -1110,6 +1131,22 @@ struct State {
     /// 预览正文的估算总高与"要不要画滚动条"
     pv_total_h: i32,
     pv_overflow: bool,
+    /// 可视行布局（每个折行段一条）：命中/高亮/复制用
+    pv_vis: Vec<VisLine>,
+    /// 表格行：复制用文本（单元格用 \t 连接），None = 直接用 pv_lines 的原文
+    pv_override: Vec<Option<String>>,
+    /// 选区两端：(逻辑行号, 行内字符偏移)
+    pv_sel_a: Option<(usize, usize)>,
+    pv_sel_b: Option<(usize, usize)>,
+    pv_drag_sel: bool,
+    pv_press: Option<(i32, i32)>,
+    /// 结果行按下：(x, y, 行号) —— 松开=单击动作，移动>6px=拖出文件
+    sr_press: Option<(i32, i32, usize)>,
+    /// 鼠标悬停的结果行（右侧浮出「打开目录」小按钮）
+    sr_row_hover: Option<usize>,
+    /// 光标是否正压在那一行的小按钮上
+    sr_btn_hover: bool,
+    pv_copy_hover: bool,
     /// 预览卡自己的毛玻璃底（1× 物理像素；和 card_bg 分开，互不覆盖）
     pv_bg: Vec<u8>,
     /// 预览正文的滚动量（逻辑像素）与"是否还有下文"
@@ -1717,12 +1754,22 @@ impl State {
             sr_caret: 0,
             sr_anchor: 0,
             sr_drag: false,
-            sr_type: 0,
+            sr_types: Vec::new(),
             sr_type_open: false,
             sr_type_hover: None,
+            sr_tpin: false,
+            sr_fopen: false,
+            sr_fhover: None,
+            sr_fpin: false,
+            sr_ftime: 0,
+            sr_fsize: 0,
+            sr_fscope: 0,
             sr_hits: Vec::new(),
             sr_rows: Vec::new(),
             sr_sort: 0,
+            sr_sort_dir: false,
+            sr_multi: Vec::new(),
+            sr_ms_anchor: None,
             sr_dir_open: None,
             pv_shown: false,
             pv_fg0: 0.0,
@@ -1735,6 +1782,16 @@ impl State {
             pv_mono: false,
             pv_img: None,
             pv_kind: 0,
+            pv_vis: Vec::new(),
+            pv_override: Vec::new(),
+            pv_sel_a: None,
+            pv_sel_b: None,
+            pv_drag_sel: false,
+            pv_press: None,
+            sr_press: None,
+            sr_row_hover: None,
+            sr_btn_hover: false,
+            pv_copy_hover: false,
             pv_bg: Vec::new(),
             pv_close_hover: false,
             pv_total_h: 0,
@@ -4773,6 +4830,67 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// 低配机：连续慢帧三次 → 盘面固定纸面、跳过展开动画（公司机实测 draw 100~640ms）
+static LOWPERF: AtomicBool = AtomicBool::new(false);
+static LOWPERF_HITS: AtomicU32 = AtomicU32::new(0);
+
+/// 静态盘面缓存：纸面+描边+投影+渐变+环带整块存下来，hover/滚动时只拷像素
+struct DiscSurf {
+    r: u32,
+    n: usize,
+    dark: bool,
+    paper: bool,
+    rev: u64,
+    canvas: i32,
+    drop: bool,
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+    px: Vec<u8>,
+}
+
+thread_local! {
+    static DISC_SURF: std::cell::RefCell<Option<DiscSurf>> = const { std::cell::RefCell::new(None) };
+}
+
+fn disc_surf_drop() {
+    DISC_SURF.with(|c| {
+        *c.borrow_mut() = None;
+    });
+}
+
+fn disc_surf_on() -> bool {
+    std::env::var("PIPIE_DISC_SURF").map(|v| v != "0").unwrap_or(true)
+}
+
+fn disc_surf_blit(st: &State, buf: &mut [u8], disc_r: f32, n: usize, paper: bool) -> bool {
+    if !disc_surf_on() {
+        return false;
+    }
+    DISC_SURF.with(|c| {
+        let b = c.borrow();
+        let Some(l) = b.as_ref() else { return false };
+        if l.r != disc_r.to_bits()
+            || l.n != n
+            || l.dark != st.glass_liquid
+            || l.paper != paper
+            || l.rev != GLASS_BG_REV.load(Ordering::Relaxed)
+            || l.canvas != canvas()
+            || l.drop != st.drop_mode
+        {
+            return false;
+        }
+        let w = canvas() as usize;
+        for row in 0..l.h {
+            let dst = ((l.y0 + row) * w + l.x0) * 4;
+            let src = row * l.w * 4;
+            buf[dst..dst + l.w * 4].copy_from_slice(&l.px[src..src + l.w * 4]);
+        }
+        true
+    })
+}
+
 /// 收起菜单 / 关掉玻璃选项时释放那块 bbox
 fn glass_disc_drop() {
     GLASS_DISC_CACHE.with(|c| {
@@ -5266,7 +5384,9 @@ unsafe fn draw_scene(st: &mut State, buf: &mut [u8]) {
         buf.copy_from_slice(src);
     }
 
-    let pop_k = if st.entering || now - st.ent0 < 0.32 {
+    let pop_k = if LOWPERF.load(Ordering::Relaxed) {
+        1.0
+    } else if st.entering || now - st.ent0 < 0.32 {
         clamp01(((now - st.ent0) / 0.32) as f32)
     } else {
         1.0
@@ -5283,7 +5403,18 @@ unsafe fn draw_scene(st: &mut State, buf: &mut [u8]) {
     //「保持样式一致，不要一会玻璃一会纸质」）。装饰槽自带底板，玻璃下也看得清。
     // 例外：抓屏已经判死（慢/黑帧）—— 玻璃没有背景可透，只剩一块没有渐变/环带的
     // 死灰盘；这时候按日志里承诺的「退回纸面」真的画纸面，观感和纸面模式一致。
-    let paper_disc = !st.glass || capture_dead();
+    // 低配机（draw >60ms×3）：玻璃每帧重建太贵，直接固定纸面 —— 材质统一，也不会再出现
+    // "外圈玻璃内圈实心"的观感差
+    let paper_disc = !st.glass
+        || capture_dead()
+        || LOWPERF.load(Ordering::Relaxed)
+        || std::env::var_os("PIPIE_LOWPERF").is_some();
+    // 静态盘面缓存：命中就整块拷像素（hover/滚轮时盘面一个像素都没变）
+    let mut surf_done = false;
+    if pop >= 0.999 && disc_surf_blit(&*st, buf, disc_r, n, paper_disc) {
+        surf_done = true;
+    }
+    if !surf_done {
     let (rim_col, rim_a) = if !paper_disc {
         ((250u8, 250u8, 252u8), 0.42)
     } else {
@@ -5366,6 +5497,41 @@ unsafe fn draw_scene(st: &mut State, buf: &mut [u8]) {
             mixc(pal.paper, pal.ink, BAND_DARK),
             1.0,
         );
+    }
+
+        // 画完把整块盘面存起来（展开动画结束后的第一帧做一次）
+        if pop >= 0.999 && disc_surf_on() {
+            let m = 44.0 * k();
+            let cx = cc();
+            let x0 = (cx - disc_r - m).max(0.0) as usize;
+            let y0 = x0;
+            let x1 = ((cx + disc_r + m).min(canvas() as f32 - 1.0)) as usize;
+            let y1 = x1;
+            let w = canvas() as usize;
+            let lw = x1 - x0 + 1;
+            let lh = y1 - y0 + 1;
+            let mut px = Vec::with_capacity(lw * lh * 4);
+            for row in y0..=y1 {
+                let base = (row * w + x0) * 4;
+                px.extend_from_slice(&buf[base..base + lw * 4]);
+            }
+            DISC_SURF.with(|c| {
+                *c.borrow_mut() = Some(DiscSurf {
+                    r: disc_r.to_bits(),
+                    n,
+                    dark: st.glass_liquid,
+                    paper: paper_disc,
+                    rev: GLASS_BG_REV.load(Ordering::Relaxed),
+                    canvas: canvas(),
+                    drop: st.drop_mode,
+                    x0,
+                    y0,
+                    w: lw,
+                    h: lh,
+                    px,
+                });
+            });
+        }
     }
 
     // ── 2. 中心头像：GrokBot 式表情球 ──
@@ -10722,6 +10888,31 @@ fn cancel_loading(st: &mut State) {
 
 /// 窗口条目的 relaunch 里如果带着网址（浏览器窗口拖进来的条目就是这样），
 /// 取出来：窗口找不回来时要**导航到那个页面**，不能只把浏览器拎到前台。
+/// 两个网址是不是同一个页面（忽略大小写 / 末尾斜杠 / 锚点）
+fn same_page(a: &str, b: &str) -> bool {
+    let norm = |u: &str| {
+        let u = u.trim();
+        let u = u.split('#').next().unwrap_or(u);
+        u.trim_end_matches('/').to_ascii_lowercase()
+    };
+    !a.is_empty() && norm(a) == norm(b)
+}
+
+/// 用指定浏览器打开网址（不走系统默认浏览器）
+unsafe fn open_in_browser(exe: &str, url: &str) -> bool {
+    let e = wide(exe);
+    let u = wide(url);
+    let r = ShellExecuteW(
+        HWND(ptr::null_mut()),
+        PCWSTR::null(),
+        PCWSTR(e.as_ptr()),
+        PCWSTR(u.as_ptr()),
+        PCWSTR::null(),
+        SW_SHOWNORMAL,
+    );
+    (r.0 as usize) > 32
+}
+
 fn relaunch_url(s: &str) -> Option<&str> {
     s.split_whitespace()
         .map(|t| t.trim_matches(|c: char| c == '"' || c == '\''))
@@ -10744,10 +10935,26 @@ unsafe fn activate_window_action(it: &ItemEntry) -> &'static str {
     // ⚠️ 以前这里会退回「同程序任意窗口」→ 只把浏览器拎到前台、页面没打开
     //    （用户 2026-11-10 报的正是这条）。
     let page = relaunch_url(&it.relaunch);
-    if page.is_some() {
+    if let Some(p) = page {
         // 浏览器网页条目：**别按标题去抓一个同程序窗口**（抓到的可能停在任何标签）。
-        // launch 会先按地址栏/标题切到真正开着的标签，找不到才新开这个网址。
-        launch(page.unwrap());
+        // ⚠️ 也不能直接 `launch(url)` —— 那是系统默认浏览器：用户拖的是 Chrome 页签，
+        //    点开却蹦出 Edge（2026-11-27 反馈）。条目记着宿主浏览器 exe，就用它打开。
+        if is_browser_exe(&it.target) {
+            if it.live_hwnd != 0 {
+                let hw = HWND(it.live_hwnd as *mut c_void);
+                if IsWindow(hw).as_bool() {
+                    if let Some(cur) = browser_window_url(hw) {
+                        if same_page(&cur, p) && focus_verified(hw) {
+                            return "focus-page";
+                        }
+                    }
+                }
+            }
+            if open_in_browser(&it.target, p) {
+                return "url-exe";
+            }
+        }
+        launch(p);
         return "url";
     }
     if let Some(found) = find_item_window(&it.target, &it.name) {
@@ -12747,8 +12954,6 @@ unsafe fn read_persistent(st: &mut State) {
                 st.sr_on = v != "0";
             } else if let Some(v) = get("sr_ring_pos=") {
                 st.sr_ring_pos = v.parse::<usize>().unwrap_or(usize::MAX);
-            } else if let Some(v) = get("sr_type=") {
-                st.sr_type = v.parse::<u8>().unwrap_or(0).min(9);
             } else if let Some(v) = get("sr_preview=") {
                 // 缺省 = 开：单击就预览是默认手感
                 st.sr_click_preview = v != "0";
@@ -13659,7 +13864,7 @@ fn favicon_dir() -> String {
 fn url_host(url: &str) -> Option<String> {
     let rest = url.split_once("://")?.1;
     let host = rest.split(['/', '?', '#']).next()?;
-    let host = host.rsplit('@').next()?;
+    let host = host.rsplit('\\').next()?;
     let host = host.split(':').next()?.trim().to_ascii_lowercase();
     if host.is_empty() || host.len() > 120 || !host.contains('.') {
         return None;
@@ -17758,6 +17963,20 @@ unsafe fn frame(st: &mut State, alpha: u8) {
     let t0 = GetTickCount();
     draw_scene(st, buf);
     let t1 = GetTickCount();
+    // 慢帧自证：连续 3 帧绘制 >60ms 就切低配（纸面 + 无展开动画 + 静态盘面缓存）
+    {
+        let draw_ms = t1.wrapping_sub(t0);
+        if draw_ms > 60 {
+            let h = LOWPERF_HITS.fetch_add(1, Ordering::Relaxed) + 1;
+            if h >= 3 && !LOWPERF.swap(true, Ordering::Relaxed) {
+                glass_disc_drop();
+                disc_surf_drop();
+                clip_log(&format!("LOWPERF：draw {draw_ms}ms×3 → 盘面固定纸面、跳过展开动画"));
+            }
+        } else if draw_ms < 25 {
+            LOWPERF_HITS.store(0, Ordering::Relaxed);
+        }
+    }
     premultiply(buf);
     let t2 = GetTickCount();
 
@@ -18377,18 +18596,137 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 5 => st.pv_md as usize,
                 6 => st.pv_scroll as usize,
                 7 => st.pv_more as usize,
+                8 => pv_sel_count(st),
                 _ => 0,
             };
             LRESULT(v as isize)
         }
-        WM_APP_SRTYPE => {
-            // 自动化：直接设类型（w & 0xFF = 类型，bit8 = 顺手把面板打开供截图）
+        WM_APP_PVCOPY => {
+            // 自动化：0 = 按当前选区，1 = 强制复制全部
             let st = state_of(hwnd);
-            st.sr_type = (w.0 & 0xFF) as u8;
+            if w.0 as u32 == 1 {
+                st.pv_sel_a = None;
+                st.pv_sel_b = None;
+            }
+            LRESULT(preview_copy(st) as isize)
+        }
+        WM_APP_SRMULTI => {
+            // 自动化：w=0 清空 / 1 选中 0..2（模拟 Shift） / 2 toggle 第 1 行（模拟 Ctrl）
+            let st = state_of(hwnd);
+            match w.0 as u32 {
+                0 => {
+                    st.sr_multi.clear();
+                    st.sr_ms_anchor = None;
+                }
+                1 => {
+                    st.sr_multi.clear();
+                    for k in 0..=2.min(st.sr_rows.len().saturating_sub(1)) {
+                        st.sr_multi.push(k);
+                    }
+                    st.sr_ms_anchor = Some(0);
+                }
+                2 => {
+                    let i = 1.min(st.sr_rows.len().saturating_sub(1));
+                    if let Some(p) = st.sr_multi.iter().position(|v| *v == i) {
+                        st.sr_multi.remove(p);
+                    } else {
+                        st.sr_multi.push(i);
+                        st.sr_multi.sort_unstable();
+                    }
+                }
+                _ => {}
+            }
+            search_present(st);
+            LRESULT(st.sr_multi.len() as isize)
+        }
+        WM_APP_IDXDIRTY => {
+            IDX_NOTIFY_PEND.store(false, Ordering::SeqCst);
+            let st = state_of(hwnd);
+            if st.sr_shown {
+                search_present(st);
+            }
+            // ⚠️ 防抖不能"每来一条就重置再等"：后台有持续写入（日志/缓存）时永远等不到静默，
+            //    实测 20 秒都不更新。改成：一次只排一个定时器，2.5 秒到点就跑，期间新变化只排队。
+            if !IDX_DEBOUNCING.swap(true, Ordering::SeqCst) {
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(2500));
+                    IDX_DEBOUNCING.store(false, Ordering::SeqCst);
+                    let mut guard = 0;
+                    while IDX_SYNCING.swap(true, Ordering::SeqCst) {
+                        guard += 1;
+                        if guard > 600 {
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                    }
+                    idx_sync_worker();
+                });
+            }
+            LRESULT(0)
+        }
+        WM_APP_IDXSYNCED => {
+            let st = state_of(hwnd);
+            if std::env::var_os("PIPIE_IDXLOG").is_some() {
+                eprintln!("[idx] synced shown={} q={:?} rows={}", st.sr_shown, st.sr_q, st.sr_rows.len());
+            }
+            if st.sr_shown && SR_READY.load(Ordering::Relaxed) {
+                if !st.sr_q.trim().is_empty() {
+                    sr_apply(st);
+                }
+                search_present(st);
+            }
+            // 空闲落盘：限频 + 异步，不挡搜索
+            idx_maybe_save_async();
+            LRESULT(0)
+        }
+        WM_APP_SRTYPE => {
+            // 自动化：w & 0xFF = 类型（0 = 全部），bit8 = 顺手把面板打开供截图
+            let st = state_of(hwnd);
+            let t = (w.0 & 0xFF) as u8;
+            st.sr_types.clear();
+            if t != 0 {
+                st.sr_types.push(t);
+            }
             st.sr_type_open = (w.0 & 0x100) != 0;
+            st.sr_tpin = false;
+            st.sr_fopen = false;
+            st.sr_fpin = false;
+            st.sr_fhover = None;
             sr_apply(st);
             search_present(st);
             LRESULT(st.sr_rows.len() as isize)
+        }
+        WM_APP_SRFILTER => {
+            // 自动化：0-1 时间 / 2-3 大小 / 4-5 范围 / bit8 开面板
+            let st = state_of(hwnd);
+            let v = w.0;
+            st.sr_ftime = (v & 3) as u8;
+            st.sr_fsize = ((v >> 2) & 3) as u8;
+            st.sr_fscope = ((v >> 4) & 3) as u8;
+            st.sr_fopen = (v & 0x100) != 0;
+            st.sr_fpin = false;
+            st.sr_fhover = None;
+            st.sr_type_open = false;
+            st.sr_tpin = false;
+            st.sr_type_hover = None;
+            sr_apply(st);
+            search_present(st);
+            LRESULT(st.sr_rows.len() as isize)
+        }
+        WM_APP_SRFRECT => {
+            // 自动化：筛选条目中心（x | y<<16）
+            let st = state_of(hwnd);
+            let (_, items) = unsafe { sr_filter_panel_rects(st.c_lo_dc, st) };
+            let key = w.0 as usize;
+            let mut v = 0usize;
+            for (r, g, val) in items {
+                let k = if g == 9 { 999 } else { g as usize * 16 + val as usize };
+                if k == key {
+                    v = ((((r.top + r.bottom) / 2) as usize) << 16) | (((r.left + r.right) / 2) as usize & 0xFFFF);
+                    break;
+                }
+            }
+            LRESULT(v as isize)
         }
         WM_APP_SRPREVIEW => {
             let st = state_of(hwnd);
@@ -18421,7 +18759,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     let h = SEARCH_HWND.load(Ordering::Relaxed);
                     (h != 0 && unsafe { IsWindowVisible(HWND(h as *mut c_void)) }.as_bool()) as usize
                 }
-                6 => st.sr_type as usize,
+                6 => st.sr_types.len(),
                 7 => st.sr_type_open as usize,
                 8 => st.sr_caret,
                 9 => st.sr_anchor,
@@ -18433,6 +18771,49 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                         v |= (*b as u64) << (8 * i);
                     }
                     v as usize
+                }
+                16 => BODY_READY.load(Ordering::Relaxed) as usize,
+                17 => BODY_BUILDING.load(Ordering::Relaxed) as usize,
+                18 => st.sr_row_hover.map(|i| i + 1).unwrap_or(0),
+                19 => st.sr_btn_hover as usize,
+                20 => st.sr_multi.len(),
+                21 => st.sr_ftime as usize,
+                22 => st.sr_fsize as usize,
+                23 => st.sr_fscope as usize,
+                24 => sr_filter_n(st),
+                25 => st.sr_fopen as usize,
+                30..=34 => {
+                    // 第 (w-30) 颗排序胶囊的中心（x | y<<16）
+                    let chips = unsafe { sr_chip_rects(st.c_lo_dc, st) };
+                    match chips.get((w.0 as u32 - 30) as usize) {
+                        Some((r, _)) => (((((r.top + r.bottom) / 2) as usize) << 16)
+                            | (((r.left + r.right) / 2) as usize & 0xFFFF)) as usize,
+                        None => 0,
+                    }
+                }
+                35 => {
+                    // 筛选胶囊中心
+                    let r = unsafe { sr_filter_chip_rect(st.c_lo_dc, st) };
+                    (((((r.top + r.bottom) / 2) as usize) << 16)
+                        | (((r.left + r.right) / 2) as usize & 0xFFFF)) as usize
+                }
+                36 => {
+                    // 类型胶囊中心
+                    let r = unsafe { sr_type_chip_rect(st.c_lo_dc, st) };
+                    (((((r.top + r.bottom) / 2) as usize) << 16)
+                        | (((r.left + r.right) / 2) as usize & 0xFFFF)) as usize
+                }
+                37 => st.sr_sort as usize,
+                38 => st.sr_sort_dir as usize,
+                26..=29 => {
+                    // 筛选面板 rect（左/上/右/下）
+                    let (panel, _) = unsafe { sr_filter_panel_rects(st.c_lo_dc, st) };
+                    match w.0 as u32 {
+                        26 => panel.left as usize,
+                        27 => panel.top as usize,
+                        28 => panel.right as usize,
+                        _ => panel.bottom as usize,
+                    }
                 }
                 12..=15 => {
                     // 类型下拉面板 rect（逻辑坐标：左/上/右/下），自动化点选用
@@ -19853,6 +20234,25 @@ WM_APP_DISMISS_FG => {
                         trim_working_set();
                     }
                 }
+                // 检索索引空闲卸载：关掉检索卡 N 秒（默认 120s）后把索引从内存放掉，
+                // 平时只占几 MB；下次打开检索时从 files.idx 装载（~0.5s），不重建。
+                let closed = SR_CLOSED_AT.load(Ordering::Relaxed);
+                if closed != 0
+                    && !st.sr_shown
+                    && !SR_BUILDING.load(Ordering::Relaxed)
+                    && !IDX_SYNCING.load(Ordering::Relaxed)
+                    && !SR_LOADING.load(Ordering::Relaxed)
+                {
+                    let lim = std::env::var("PIPIE_IDX_UNLOAD_SECS")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                        .unwrap_or(30);
+                    if (unix_now() as u64).saturating_sub(closed) >= lim {
+                        SR_CLOSED_AT.store(0, Ordering::SeqCst);
+                        search_index_unload();
+                        trim_working_set();
+                    }
+                }
                 // 在线升级的**周期**检查也挂这条定时器：常驻进程可能十天不重启，
                 // 只在启动时查一次就永远等不到发版（用户 2026-10-27 要「可以每天检查」）。
                 // ⚠️ 三道闸缺一不可：`update_st == 1` = 已经有一发在跑（别叠）；
@@ -20173,6 +20573,8 @@ enum Ctl {
     SrPreview,
     /// 应用页底部「检索」总开关（关 = 轮盘上摘掉图标）
     SearchOn,
+    /// 检索页「立即重建索引」
+    IdxRebuild,
 }
 
 // ── 检索页：目前只有一张「点击预览」开关卡 ──
@@ -20189,6 +20591,13 @@ fn sr_page_sw_rect() -> RECT {
 }
 fn sr_page_tip_rect() -> RECT {
     RECT { left: S_X0 + 90, top: S_LIST_TOP + 18, right: S_X0 + 108, bottom: S_LIST_TOP + 36 }
+}
+
+fn idx_rebuild_btn_rect() -> RECT {
+    RECT { left: S_X0, top: S_LIST_TOP + CLIP_CARD_H + 14, right: S_X0 + 190, bottom: S_LIST_TOP + CLIP_CARD_H + 14 + 36 }
+}
+fn idx_rebuild_tip_rect() -> RECT {
+    RECT { left: S_X0 + 200, top: S_LIST_TOP + CLIP_CARD_H + 14, right: S_X1, bottom: S_LIST_TOP + CLIP_CARD_H + 14 + 36 }
 }
 
 unsafe fn s_paint_search(st: &mut State, dc: HDC, pal: &Pal) {
@@ -20213,6 +20622,20 @@ unsafe fn s_paint_search(st: &mut State, dc: HDC, pal: &Pal) {
         pal.ink, st.sf_body, false);
     draw_tip_icon(st, dc, pal, tr, 11);
     g_switch(dc, pal, sw, st.sw_a[8]);
+
+    // 立即重建索引（监听盲区兜底 / 怀疑索引不对时手动来一次）
+    let bb = idx_rebuild_btn_rect();
+    let building = SR_BUILDING.load(Ordering::Relaxed);
+    let hv = hov(st, Ctl::IdxRebuild);
+    let label = if building {
+        format!("重建中… {} 千", SR_SCANNED.load(Ordering::Relaxed) / 1000)
+    } else {
+        String::from("立即重建索引")
+    };
+    g_rrect(dc, bb, 10, mixc(pal.paper, pal.ink, 0.04 + 0.05 * hv), Some(pal.edge), 2);
+    g_text(dc, &label, bb, mixc(pal.ink, pal.paper, if building { 0.5 } else { 0.0 }), st.sf_body, true);
+    g_text(dc, "后台整盘重新扫描，建立期间也能正常搜索",
+        idx_rebuild_tip_rect(), mixc(pal.paper, pal.ink, 0.45), st.sf_small, false);
 }
 
 // ══ 交互页几何（绘制与命中共用，别写第二份）══
@@ -22532,6 +22955,9 @@ fn s_hit(st: &State, x: i32, y: i32) -> Ctl {
             if in_rect(sr_page_card_rect(), x, y) {
                 return Ctl::SrPreview;
             }
+            if in_rect(idx_rebuild_btn_rect(), x, y) {
+                return Ctl::IdxRebuild;
+            }
         }
         2 => {
             // 底部三张独立的「默认应用」卡先判：它们在 `S_LIST_BOT` 之下，
@@ -23180,6 +23606,21 @@ unsafe fn s_click(st: &mut State, hwnd: HWND, x: i32, y: i32) {
             unsafe { sr_set_on(st, !st.sr_on) };
             setup_kick(st, hwnd);
         }
+        Ctl::IdxRebuild => {
+            if !SR_BUILDING.swap(true, Ordering::SeqCst) {
+                SR_SCANNED.store(0, Ordering::SeqCst);
+                std::thread::spawn(|| {
+                    let (fresh, _st) = unsafe { idx_build_all() };
+                    let _ = idx_save(&fresh);
+                    *SR_IDX.lock().unwrap_or_else(|e| e.into_inner()) = Some(fresh);
+                    SR_BUILDING.store(false, Ordering::SeqCst);
+                    SR_READY.store(true, Ordering::SeqCst);
+                    body_build_all(None);
+                    unsafe { post(WM_APP_IDXSYNCED, 0, 0); }
+                });
+            }
+            setup_kick(st, hwnd);
+        }
         Ctl::AppHead(ai) => {
             st.set_expanded = if st.set_expanded == ai { usize::MAX } else { ai };
             st.set_scroll = st.set_scroll.min(s_scroll_max(st));
@@ -23731,7 +24172,6 @@ unsafe fn save_settings(st: &State) {
     out.push_str(&format!("clip_y={}\r\n", st.cl_y));
     out.push_str(&format!("note={}\r\n", b(st.note_on)));
     out.push_str(&format!("sr_preview={}\r\n", b(st.sr_click_preview)));
-    out.push_str(&format!("sr_type={}\r\n", st.sr_type));
     out.push_str(&format!("search={}\r\n", b(st.sr_on)));
     out.push_str(&format!("sr_ring_pos={}\r\n", st.sr_ring_pos));
     out.push_str(&format!("decor={}\r\n", st.decor.join(",")));
@@ -32406,6 +32846,7 @@ const IDX_MAGIC: &[u8; 8] = b"PIGOIDX2";
 static SR_SCANNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 const IDX_MAX_ENTRIES: usize = 4_000_000;
 
+#[derive(Clone)]
 pub struct FileIdx {
     pub dirs: Vec<String>,    // 目录完整路径（展示）
     pub dirs_lc: Vec<String>, // 小写（检索用）
@@ -32864,6 +33305,765 @@ pub fn idx_load() -> Option<FileIdx> {
     Some(idx)
 }
 
+// ───────────────────── 实时增量：目录监听 + 脏目录补丁 ─────────────────────
+//
+// 不要求管理员权限（USN 日志普通用户读不了），改用 ReadDirectoryChangesW：
+// 监听 %USERPROFILE%（递归）和各数据盘的顶层目录；收到变化后防抖 2.5 秒，
+// 把"变化的父目录"从索引里摘掉再原地重扫，几秒内就能搜到刚建的文件。
+// 监听溢出 / 变化太碎时退回整盘重建（安全兜底）。
+
+static IDX_CHANGED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static IDX_OVERFLOW: AtomicBool = AtomicBool::new(false);
+static IDX_LIVE: AtomicBool = AtomicBool::new(false);
+static IDX_SYNCING: AtomicBool = AtomicBool::new(false);
+static IDX_NOTIFY_PEND: AtomicBool = AtomicBool::new(false);
+static IDX_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static IDX_DEBOUNCING: AtomicBool = AtomicBool::new(false);
+static IDX_WATCHERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static IDX_LAST_SAVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static IDX_UNSAVED: AtomicBool = AtomicBool::new(false);
+/// 上次整盘重建时间（秒）：监听溢出时最多 10 分钟一次，避免连锁重建
+static IDX_FULL_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 溢出错过变化后，等冷却结束自动补一次整盘重建（避免半天的实时缺口）
+static IDX_REBUILD_PENDING: AtomicBool = AtomicBool::new(false);
+const WM_APP_IDXDIRTY: u32 = WM_APP + 83;
+const WM_APP_IDXSYNCED: u32 = WM_APP + 84;
+const TIMER_IDX_SYNC: usize = 13;
+
+/// 这些路径片段在索引时就要跳过，监听到它们的变化也直接无视
+fn idx_path_ignored(lc: &str) -> bool {
+    for seg in lc.split('\\') {
+        if matches!(
+            seg,
+            "appdata" | "windows" | "programdata" | "$recycle.bin" | "node_modules" | ".git"
+                | "target" | ".cache" | "temp" | "system volume information"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 高频变化的缓存/日志目录：补进去也马上过期，只会把防抖拖死 → 监听直接无视
+fn idx_churn_dir(lc: &str) -> bool {
+    for seg in lc.split('\\') {
+        if matches!(
+            seg,
+            "logs" | "log" | "state" | "cache" | "tmp" | "crashpad" | "telemetry"
+                | "blob_storage" | "gpucache" | "code cache" | "service worker"
+                | "session storage" | "indexeddb" | "webstorage" | "shadercache"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn idx_add_changed(parent: &str) {
+    let plc = parent.to_lowercase();
+    if parent.is_empty() || idx_path_ignored(&plc) || idx_churn_dir(&plc) {
+        return;
+    }
+    if std::env::var_os("PIPIE_IDXLOG").is_some() {
+        eprintln!("[idx] changed {parent}");
+    }
+    if let Ok(mut v) = IDX_CHANGED.lock() {
+        if v.len() < 4096 && !v.iter().any(|x| x.eq_ignore_ascii_case(parent)) {
+            v.push(parent.to_string());
+        }
+    }
+}
+
+fn idx_notify_dirty() {
+    IDX_GEN.fetch_add(1, Ordering::SeqCst);
+    if IDX_NOTIFY_PEND.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    unsafe {
+        post(WM_APP_IDXDIRTY, 0, 0);
+    }
+}
+
+/// 监听哪些根：用户目录 + 数据盘（非 C）的顶层目录
+unsafe fn idx_watch_roots() -> Vec<String> {
+    use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    let mut out: Vec<String> = Vec::new();
+    if let Ok(up) = std::env::var("USERPROFILE") {
+        if !up.trim().is_empty() {
+            out.push(up.trim().to_string());
+        }
+    }
+    if let Ok(extra) = std::env::var("PIPIE_WATCH_EXTRA") {
+        for p in extra.split(';') {
+            if !p.trim().is_empty() {
+                out.push(p.trim().to_string());
+            }
+        }
+    }
+    let mask = GetLogicalDrives();
+    for i in 0..26u32 {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        let letter = (b'A' + i as u8) as char;
+        let root = format!("{letter}:\\");
+        let mut w = wide(&root);
+        if GetDriveTypeW(PCWSTR(w.as_mut_ptr())) != 3 {
+            continue;
+        }
+        let pat = format!("{root}*");
+        let mut wp = wide(&pat);
+        let mut fd = std::mem::zeroed::<windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW>();
+        if let Ok(h) = windows::Win32::Storage::FileSystem::FindFirstFileW(PCWSTR(wp.as_mut_ptr()), &mut fd) {
+            loop {
+                let name = PCWSTR(fd.cFileName.as_ptr()).to_string().unwrap_or_default();
+                let nlc = name.to_lowercase();
+                let sys = matches!(
+                    nlc.as_str(),
+                    "windows"
+                        | "program files"
+                        | "program files (x86)"
+                        | "programdata"
+                        | "$recycle.bin"
+                        | "system volume information"
+                        | "recovery"
+                        | "perflogs"
+                        | "msocache"
+                        | "config.msi"
+                        | "boot"
+                        | "users"
+                );
+                if !name.is_empty()
+                    && name != "."
+                    && name != ".."
+                    && !sys
+                    && (fd.dwFileAttributes
+                        & windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY.0)
+                        != 0
+                    && !idx_skip_dir(&nlc)
+                {
+                    out.push(format!("{root}{name}"));
+                    if out.len() >= 200 {
+                        break;
+                    }
+                }
+                if windows::Win32::Storage::FileSystem::FindNextFileW(h, &mut fd).is_err() {
+                    break;
+                }
+            }
+            let _ = windows::Win32::Storage::FileSystem::FindClose(h);
+        }
+    }
+    out
+}
+
+unsafe fn idx_watch_loop(root: String) {
+    use windows::Win32::Storage::FileSystem::{
+        ReadDirectoryChangesW, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+        FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    const FILE_LIST_DIR: u32 = 0x0001;
+    let w = wide(&root);
+    let h = match CreateFileW(
+        PCWSTR(w.as_ptr()),
+        FILE_LIST_DIR,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        None,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        None,
+    ) {
+        Ok(h) => h,
+        Err(_) => return,
+    };
+    IDX_WATCHERS.fetch_add(1, Ordering::SeqCst);
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        let mut ret = 0u32;
+        let mask = FILE_NOTIFY_CHANGE_FILE_NAME
+            | FILE_NOTIFY_CHANGE_DIR_NAME
+            | FILE_NOTIFY_CHANGE_SIZE
+            | FILE_NOTIFY_CHANGE_LAST_WRITE;
+        let r = ReadDirectoryChangesW(
+            h,
+            buf.as_mut_ptr() as *mut core::ffi::c_void,
+            buf.len() as u32,
+            true,
+            mask,
+            Some(&mut ret),
+            None,
+            None,
+        );
+        if r.is_err() || ret == 0 {
+            // 缓冲区溢出 / 句柄失效：本次变化不可靠 → 交给上层限频整盘重建。
+            // 不再把整个根目录塞进脏队列（那等于每次溢出都全盘重扫一遍子树）。
+            IDX_OVERFLOW.store(true, Ordering::SeqCst);
+            idx_notify_dirty();
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            continue;
+        }
+        let mut off = 0usize;
+        while off + 12 <= ret as usize {
+            let next = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
+            let action = u32::from_le_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]);
+            let nlen = u32::from_le_bytes([buf[off + 8], buf[off + 9], buf[off + 10], buf[off + 11]]) as usize;
+            if off + 12 + nlen <= buf.len() && nlen % 2 == 0 {
+                let mut name = String::new();
+                for c in buf[off + 12..off + 12 + nlen].chunks_exact(2) {
+                    name.push(u16::from_le_bytes([c[0], c[1]]) as u8 as char);
+                }
+                let _ = action;
+                let full = if root.ends_with('\\') {
+                    format!("{root}{name}")
+                } else {
+                    format!("{root}\\{name}")
+                };
+                if let Some((parent, _)) = full.rsplit_once('\\') {
+                    idx_add_changed(parent);
+                }
+            }
+            if next == 0 {
+                break;
+            }
+            off += next;
+        }
+        idx_notify_dirty();
+    }
+}
+
+/// 只启动一次（进程内）
+fn idx_watch_start() {
+    if IDX_LIVE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let roots = unsafe { idx_watch_roots() };
+    if std::env::var_os("PIPIE_IDXLOG").is_some() {
+        eprintln!("[idx] watch roots={}", roots.len());
+    }
+    let n = roots.len();
+    for r in roots {
+        std::thread::spawn(move || unsafe { idx_watch_loop(r) });
+    }
+    // 刚启动先给整盘重建一个冷却窗口：后台一有密集写入就马上全盘重扫太贵，
+    // 错过的变化由「冷却结束后自动补一次整盘」兜底。
+    IDX_FULL_AT.store(unix_now() as u64, Ordering::SeqCst);
+    let _ = n;
+}
+
+fn idx_arena_copy(dst: &mut Vec<u8>, src: &[u8], off: usize, len: usize) -> u32 {
+    let o = dst.len() as u32;
+    if off + len <= src.len() {
+        dst.extend_from_slice(&src[off..off + len]);
+    }
+    o
+}
+
+/// 把 prefixes 及其子树从索引里摘掉（不改 built_at）
+fn idx_filter_prefixes(old: &FileIdx, prefixes: &[String]) -> FileIdx {
+    let lows: Vec<String> = prefixes.iter().map(|p| p.to_lowercase()).collect();
+    let under = |d: &str| {
+        lows.iter().any(|p| {
+            d == p.as_str() || (d.starts_with(p.as_str()) && d.as_bytes().get(p.len()) == Some(&b'\\'))
+        })
+    };
+    let mut new = FileIdx::new();
+    let mut remap: Vec<u32> = vec![u32::MAX; old.dirs.len()];
+    for i in 0..old.dirs.len() {
+        if !under(&old.dirs_lc[i]) {
+            remap[i] = new.dirs.len() as u32;
+            new.dirs.push(old.dirs[i].clone());
+            new.dirs_lc.push(old.dirs_lc[i].clone());
+        }
+    }
+    for i in 0..old.name_off.len() {
+        let did = old.dir_id[i] as usize;
+        if did >= remap.len() || remap[did] == u32::MAX {
+            continue;
+        }
+        let no = idx_arena_copy(&mut new.names, &old.names, old.name_off[i] as usize, old.name_len[i] as usize);
+        new.name_off.push(no);
+        new.name_len.push(old.name_len[i]);
+        let lo = idx_arena_copy(&mut new.names_lc, &old.names_lc, old.name_lc_off[i] as usize, old.name_lc_len[i] as usize);
+        new.name_lc_off.push(lo);
+        new.name_lc_len.push(old.name_lc_len[i]);
+        let io = idx_arena_copy(&mut new.py_ini, &old.py_ini, old.ini_off[i] as usize, old.ini_len[i] as usize);
+        new.ini_off.push(io);
+        new.ini_len.push(old.ini_len[i]);
+        let fo = idx_arena_copy(&mut new.py_full, &old.py_full, old.full_off[i] as usize, old.full_len[i] as usize);
+        new.full_off.push(fo);
+        new.full_len.push(old.full_len[i]);
+        new.dir_id.push(remap[did]);
+        new.mtime.push(old.mtime[i]);
+        new.size_kb.push(old.size_kb[i]);
+        new.is_dir.push(old.is_dir[i]);
+    }
+    new.built_at = old.built_at;
+    new
+}
+
+fn idx_collapse(mut dirs: Vec<String>) -> Vec<String> {
+    dirs.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    let mut out: Vec<String> = Vec::new();
+    for d in dirs {
+        let dl = d.to_lowercase();
+        let covered = out.iter().any(|p| {
+            let pl = p.to_lowercase();
+            dl == pl || (dl.starts_with(&pl) && dl.as_bytes().get(pl.len()) == Some(&b'\\'))
+        });
+        if !covered {
+            out.push(d);
+        }
+    }
+    out
+}
+
+/// 后台线程：把脏目录补进索引
+fn idx_sync_worker() {
+    // 索引已卸载（空闲省内存）：变化保留在 IDX_CHANGED，等下次装载后补
+    if SR_IDX.lock().map(|g| g.is_none()).unwrap_or(true) {
+        IDX_SYNCING.store(false, Ordering::SeqCst);
+        return;
+    }
+    let mut dirs: Vec<String> = {
+        match IDX_CHANGED.lock() {
+            Ok(mut v) => std::mem::take(&mut *v),
+            Err(e) => std::mem::take(&mut *e.into_inner()),
+        }
+    };
+    let overflow = IDX_OVERFLOW.swap(false, Ordering::SeqCst);
+    dirs = idx_collapse(dirs);
+    if std::env::var_os("PIPIE_IDXLOG").is_some() {
+        eprintln!("[idx] sync dirs={:?}", dirs);
+    }
+    if dirs.is_empty() && !overflow {
+        IDX_SYNCING.store(false, Ordering::SeqCst);
+        return;
+    }
+    // 通知丢失 / 变化落在卷根：整盘重建兜底，但限频 10 分钟、正文只补脏目录。
+    // 2026-11-29：以前每次溢出都整盘重建 + body_build_all，监听覆盖面扩大后频繁溢出 →
+    // 长期占满一个核、每分钟重写几十 MB 索引。
+    let root_hit = dirs.iter().any(|d| d.len() <= 3);
+    if overflow || root_hit {
+        let now = unix_now() as u64;
+        let last = IDX_FULL_AT.load(Ordering::Relaxed);
+        if now.saturating_sub(last) >= 900 {
+            IDX_FULL_AT.store(now, Ordering::SeqCst);
+            IDX_REBUILD_PENDING.store(false, Ordering::SeqCst);
+            SR_BUILDING.store(true, Ordering::SeqCst);
+            SR_SCANNED.store(0, Ordering::SeqCst);
+            let (fresh, _st) = unsafe { idx_build_all() };
+            let _ = idx_save(&fresh);
+            *SR_IDX.lock().unwrap_or_else(|e| e.into_inner()) = Some(fresh);
+            SR_BUILDING.store(false, Ordering::SeqCst);
+            if !root_hit {
+                body_patch(&dirs);
+            }
+            IDX_SYNCING.store(false, Ordering::SeqCst);
+            unsafe { post(WM_APP_IDXSYNCED, 0, 0); }
+            return;
+        }
+        // 冷却中：这次先补能补的目录；另外安排冷却结束后自动补一次整盘
+        if !IDX_REBUILD_PENDING.swap(true, Ordering::SeqCst) {
+            let wait = 900u64.saturating_sub(now.saturating_sub(last)) + 5;
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(wait));
+                IDX_OVERFLOW.store(true, Ordering::SeqCst);
+                idx_notify_dirty();
+            });
+        }
+        dirs.retain(|d| d.len() > 3);
+        if dirs.is_empty() {
+            IDX_SYNCING.store(false, Ordering::SeqCst);
+            unsafe { post(WM_APP_IDXSYNCED, 0, 0); }
+            return;
+        }
+    }
+    // 单轮最多扫 512 个目录，剩下的留到下一轮（避免一次补丁扫几千个目录把后台卡住）
+    if dirs.len() > 512 {
+        let rest: Vec<String> = dirs.split_off(512);
+        for d in &rest {
+            idx_add_changed(d);
+        }
+        idx_notify_dirty();
+    }
+    {
+        let mut g = SR_IDX.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(old) = g.take() else {
+            IDX_SYNCING.store(false, Ordering::SeqCst);
+            return;
+        };
+        let mut new = idx_filter_prefixes(&old, &dirs);
+        let mut stats = IdxStats::default();
+        for d in &dirs {
+            if d.len() <= 240 && std::path::Path::new(d).is_dir() {
+                unsafe { idx_walk(d, &mut new, &mut stats); }
+            }
+        }
+        if new.dirs.is_empty() && old.dirs.is_empty() {
+            *g = Some(old);
+        } else {
+            *g = Some(new);
+        }
+    }
+    // ⚠️ 落盘不在补丁里做：56MB 序列化 + 写盘会把"建文件后多久能搜到"拖到十几秒。
+    //    标 unsaved，由宿主在空闲时（>30s 间隔）再写。
+    if std::env::var_os("PIPIE_IDXLOG").is_some() {
+        eprintln!("[idx] sync done entries={}", SR_IDX.lock().map(|g| g.as_ref().map(|i| i.name_off.len()).unwrap_or(0)).unwrap_or(0));
+    }
+    body_patch(&dirs);
+    IDX_UNSAVED.store(true, Ordering::SeqCst);
+    IDX_SYNCING.store(false, Ordering::SeqCst);
+    let more = IDX_CHANGED.lock().map(|v| !v.is_empty()).unwrap_or(false);
+    unsafe { post(WM_APP_IDXSYNCED, 0, 0); }
+    if more {
+        idx_notify_dirty();
+    }
+}
+// ───────────────────── 正文索引（内容搜索 v1）─────────────────────
+//
+// 只对文档类抽正文：md / txt / csv / docx / doc / xlsx / pptx / pdf（PDF 依赖 IFilter）。
+// 正文按 ASCII 折叠小写存一份（切片对齐，snippet 直接从这里取），每条最多 16KB。
+// 检索时名字命中不够就补正文命中，行内显示命中片段。
+
+#[derive(Clone)]
+pub struct BodyDoc {
+    pub path_lc: String,
+    pub mtime: u32,
+    pub text: String,
+}
+
+static BODY_DOCS: std::sync::Mutex<Vec<BodyDoc>> = std::sync::Mutex::new(Vec::new());
+static BODY_READY: AtomicBool = AtomicBool::new(false);
+static BODY_BUILDING: AtomicBool = AtomicBool::new(false);
+static BODY_PROGRESS: AtomicU64 = AtomicU64::new(0);
+static BODY_TOTAL: AtomicU64 = AtomicU64::new(0);
+static BODY_LAST_SAVE: AtomicU64 = AtomicU64::new(0);
+
+fn body_path() -> String {
+    format!("{}\\idx\\body.idx", config_dir())
+}
+
+fn body_want(path: &str) -> bool {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "md" | "txt" | "csv" | "docx" | "docm" | "dotx" | "doc" | "xlsx" | "xlsm" | "pptx"
+            | "pptm"
+    )
+}
+
+fn body_norm(text: &str) -> String {
+    let mut out = String::with_capacity(text.len().min(8192));
+    let mut last_space = false;
+    for ch in text.chars() {
+        let c = if ch.is_whitespace() {
+            ' '
+        } else if ch.is_ascii_uppercase() {
+            ch.to_ascii_lowercase()
+        } else {
+            ch
+        };
+        if c == ' ' {
+            if last_space {
+                continue;
+            }
+            last_space = true;
+        } else {
+            last_space = false;
+        }
+        if out.len() + c.len_utf8() > 8192 {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn body_extract(path: &str) -> Option<String> {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > 32 * 1024 * 1024 {
+        return None;
+    }
+    let text = match ext.as_str() {
+        "md" | "txt" | "csv" => {
+            use std::io::Read;
+            let mut buf = vec![0u8; 65536];
+            let mut f = std::fs::File::open(path).ok()?;
+            let n = f.read(&mut buf).ok()?;
+            buf.truncate(n);
+            if buf.iter().take(4096).any(|b| *b == 0) {
+                return None;
+            }
+            String::from_utf8_lossy(&buf).to_string()
+        }
+        "docx" | "docm" | "dotx" => docx_lines(path)?
+            .into_iter()
+            .map(|l| l.text)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        "doc" => {
+            let data = std::fs::read(path).ok()?;
+            word_doc_text(&data, 131072)?
+        }
+        "xlsx" | "xlsm" => xlsx_lines(path)?
+            .into_iter()
+            .map(|l| l.text)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        "pptx" | "pptm" => pptx_lines(path)?
+            .into_iter()
+            .map(|l| l.text)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        "pdf" => pdf_text(path, 65536)?,
+        _ => return None,
+    };
+    let norm = body_norm(&text);
+    if norm.trim().is_empty() {
+        None
+    } else {
+        Some(norm)
+    }
+}
+
+fn body_save(docs: &[BodyDoc], name_built_at: u64) {
+    use std::io::Write;
+    let path = body_path();
+    if let Some(p) = std::path::Path::new(&path).parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    let tmp = format!("{path}.tmp");
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(b"PIGOBODY1");
+    out.extend_from_slice(&(name_built_at as u32).to_le_bytes());
+    out.extend_from_slice(&(docs.len() as u32).to_le_bytes());
+    for d in docs {
+        let pb = d.path_lc.as_bytes();
+        out.extend_from_slice(&(pb.len().min(65535) as u16).to_le_bytes());
+        out.extend_from_slice(&pb[..pb.len().min(65535)]);
+        out.extend_from_slice(&d.mtime.to_le_bytes());
+        out.extend_from_slice(&(d.text.len() as u32).to_le_bytes());
+        out.extend_from_slice(d.text.as_bytes());
+    }
+    if let Ok(mut f) = std::fs::File::create(&tmp) {
+        if f.write_all(&out).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+/// 读正文索引；返回它当初对应的"文件名索引 built_at"
+fn body_load() -> Option<u32> {
+    let b = std::fs::read(body_path()).ok()?;
+    if b.len() < 16 || &b[0..9] != b"PIGOBODY1" {
+        return None;
+    }
+    let built = u32::from_le_bytes([b[9], b[10], b[11], b[12]]);
+    let cnt = u32::from_le_bytes([b[13], b[14], b[15], b[16.min(b.len() - 1)]]) as usize;
+    let mut p = 17usize;
+    let mut docs = Vec::with_capacity(cnt.min(200_000));
+    for _ in 0..cnt {
+        if p + 2 > b.len() {
+            break;
+        }
+        let pl = u16::from_le_bytes([b[p], b[p + 1]]) as usize;
+        p += 2;
+        if p + pl + 8 > b.len() {
+            break;
+        }
+        let path = String::from_utf8_lossy(&b[p..p + pl]).to_string();
+        p += pl;
+        let mtime = u32::from_le_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]]);
+        p += 4;
+        let tl = u32::from_le_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]]) as usize;
+        p += 4;
+        if p + tl > b.len() {
+            break;
+        }
+        let text = String::from_utf8_lossy(&b[p..p + tl]).to_string();
+        p += tl;
+        docs.push(BodyDoc { path_lc: path, mtime, text });
+    }
+    *BODY_DOCS.lock().unwrap_or_else(|e| e.into_inner()) = docs;
+    BODY_READY.store(true, Ordering::SeqCst);
+    Some(built)
+}
+
+/// 从文件名索引里挑出文档候选：(path, mtime)
+fn body_candidates(prefixes: Option<&[String]>) -> Vec<(String, u32)> {
+    let mut out = Vec::new();
+    let g = SR_IDX.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(idx) = g.as_ref() else { return out };
+    for i in 0..idx.name_off.len() {
+        let path = idx.path_of(i);
+        if !body_want(&path) {
+            continue;
+        }
+        if let Some(ps) = prefixes {
+            let plc = path.to_lowercase();
+            let ok = ps.iter().any(|p| {
+                let p = p.to_lowercase();
+                plc.starts_with(&p) && plc.as_bytes().get(p.len()).map(|b| *b == b'\\' || *b == b'\\').unwrap_or(true)
+            });
+            if !ok {
+                continue;
+            }
+        }
+        out.push((path, idx.mtime[i]));
+        if out.len() >= 260_000 {
+            break;
+        }
+    }
+    out
+}
+
+fn body_build_all(limit: Option<usize>) {
+    if BODY_BUILDING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let log = std::env::var_os("PIPIE_IDXLOG").is_some();
+    if log {
+        eprintln!("[body] build start limit={:?}", limit);
+    }
+    let cands = body_candidates(None);
+    let cap = limit
+        .or_else(|| std::env::var("PIPIE_BODY_LIMIT").ok().and_then(|v| v.trim().parse().ok()))
+        .unwrap_or(usize::MAX);
+    BODY_TOTAL.store(cands.len().min(cap) as u64, Ordering::SeqCst);
+    BODY_PROGRESS.store(0, Ordering::SeqCst);
+    let mut docs: Vec<BodyDoc> = Vec::new();
+    let hard_cap = 200_000usize.min(cap);
+    let mut n = 0u64;
+    // 提取失败（损坏 zip / 没有 PDF 过滤器）也计数：否则"永远凑不满"会把全盘扫完
+    let attempts_cap = if cap == usize::MAX { usize::MAX } else { cap.saturating_mul(20).max(50) };
+    let mut attempts = 0usize;
+    for (path, mtime) in cands {
+        if docs.len() >= hard_cap || attempts >= attempts_cap {
+            break;
+        }
+        attempts += 1;
+        n += 1;
+        if n % 20 == 0 {
+            BODY_PROGRESS.store(n, Ordering::SeqCst);
+        }
+        if let Some(text) = body_extract(&path) {
+            docs.push(BodyDoc { path_lc: path.to_lowercase(), mtime, text });
+        }
+    }
+    let built = idx_built_at();
+    body_save(&docs, built);
+    let ndocs = docs.len();
+    *BODY_DOCS.lock().unwrap_or_else(|e| e.into_inner()) = docs;
+    BODY_READY.store(true, Ordering::SeqCst);
+    BODY_BUILDING.store(false, Ordering::SeqCst);
+    if log {
+        eprintln!("[body] build done docs={} attempts={}", ndocs, attempts);
+    }
+}
+
+/// 增量补丁：摘掉前缀下的正文，重抽前缀下的文档（一次最多 300 个，防卡）
+fn body_patch(prefixes: &[String]) {
+    if !BODY_READY.load(Ordering::SeqCst) || prefixes.is_empty() {
+        return;
+    }
+    let lows: Vec<String> = prefixes.iter().map(|p| p.to_lowercase()).collect();
+    let under = |p: &str| {
+        lows.iter().any(|x| {
+            p.starts_with(x.as_str()) && p.as_bytes().get(x.len()).map(|b| *b == b'\\').unwrap_or(true)
+        })
+    };
+    let cands = body_candidates(Some(prefixes));
+    let mut n = 0;
+    {
+        let mut g = BODY_DOCS.lock().unwrap_or_else(|e| e.into_inner());
+        g.retain(|d| !under(&d.path_lc));
+        for (path, mtime) in cands {
+            if n >= 300 {
+                break;
+            }
+            n += 1;
+            if let Some(text) = body_extract(&path) {
+                g.push(BodyDoc { path_lc: path.to_lowercase(), mtime, text });
+            }
+        }
+        // 落盘限频
+        let now = unix_now() as u64;
+        let last = BODY_LAST_SAVE.load(Ordering::Relaxed);
+        if now.saturating_sub(last) >= 30 {
+            BODY_LAST_SAVE.store(now, Ordering::Relaxed);
+            body_save(&g, idx_built_at());
+        }
+    }
+}
+
+fn body_search(tokens: &[String], exclude: &std::collections::HashSet<String>, limit: usize) -> Vec<FileHit> {
+    let mut out = Vec::new();
+    let g = BODY_DOCS.lock().unwrap_or_else(|e| e.into_inner());
+    for d in g.iter() {
+        if exclude.contains(&d.path_lc) {
+            continue;
+        }
+        let mut hit = true;
+        let mut first_at = usize::MAX;
+        let mut cnt = 0;
+        for t in tokens {
+            match d.text.find(t.as_str()) {
+                Some(p) => {
+                    cnt += 1;
+                    if p < first_at {
+                        first_at = p;
+                    }
+                }
+                None => {
+                    hit = false;
+                    break;
+                }
+            }
+        }
+        if !hit {
+            continue;
+        }
+        let (a, b) = snippet_span(&d.text, first_at);
+        let path = d.path_lc.clone();
+        let name = path.rsplit('\\').next().unwrap_or(&path).to_string();
+        out.push(FileHit {
+            score: 12 + (cnt.min(5) as i32) * 2,
+            path,
+            name,
+            mtime: d.mtime,
+            size_kb: 0,
+            is_dir: false,
+            snippet: Some(format!("…{}…", &d.text[a..b])),
+        });
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
+fn snippet_span(text: &str, at: usize) -> (usize, usize) {
+    let mut a = at.saturating_sub(18);
+    while a > 0 && !text.is_char_boundary(a) {
+        a -= 1;
+    }
+    let mut b = (at + 42).min(text.len());
+    while b < text.len() && !text.is_char_boundary(b) {
+        b += 1;
+    }
+    (a, b)
+}
+
+
 fn mem_find_lc(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || needle.len() > hay.len() {
         return None;
@@ -32942,6 +34142,8 @@ pub struct FileHit {
     pub mtime: u32,
     pub size_kb: u32,
     pub is_dir: bool,
+    /// 正文命中时的上下文片段（列表第二行显示）
+    pub snippet: Option<String>,
 }
 
 /// 分词（空格）都命中：优先文件名，其次目录路径；命中位置/完整度给分，再叠 mtime 新鲜度。
@@ -33038,9 +34240,54 @@ pub fn idx_search(idx: &FileIdx, query: &str, limit: usize, now: u32) -> Vec<Fil
             mtime: idx.mtime[i],
             size_kb: idx.size_kb[i],
             is_dir: idx.is_dir[i] != 0,
+            snippet: None,
         });
         if hits.len() >= cap {
             break;
+        }
+    }
+    // 目录本身也参与检索（Everything 也搜文件夹）：按叶子名匹配，多 token 可命中完整路径
+    if hits.len() < cap * 2 {
+        for d in 0..idx.dirs.len() {
+            let full_lc = &idx.dirs_lc[d];
+            let leaf_lc = full_lc.rsplit('\\').next().unwrap_or(full_lc.as_str());
+            if leaf_lc.is_empty() {
+                continue;
+            }
+            let mut score = 0i32;
+            let mut all = true;
+            for t in toks.iter() {
+                match mem_find_lc(leaf_lc.as_bytes(), t) {
+                    Some(0) if leaf_lc.len() == t.len() => score += 80,
+                    Some(0) => score += 55,
+                    Some(_) => score += 35,
+                    None => {
+                        if full_lc.as_bytes().windows(t.len()).any(|w| w == *t) {
+                            score += 8;
+                        } else {
+                            all = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !all {
+                continue;
+            }
+            let full = &idx.dirs[d];
+            let leaf = full.rsplit('\\').next().unwrap_or(full.as_str()).to_string();
+            hits.push(FileHit {
+                score: score - 10, // 目录降一档，同分时文件优先
+                path: full.clone(),
+                name: leaf,
+                mtime: 0,
+                size_kb: 0,
+                is_dir: true,
+                snippet: None,
+            });
+            if hits.len() >= cap * 2 {
+                break;
+            }
         }
     }
     hits.sort_by(|a, b| b.score.cmp(&a.score).then(b.mtime.cmp(&a.mtime)));
@@ -33082,6 +34329,9 @@ static SEARCH_HWND: AtomicIsize = AtomicIsize::new(0);
 /// 索引本体：后台线程装载/重建后放到这里；检索时短暂加锁。
 static SR_IDX: std::sync::Mutex<Option<FileIdx>> = std::sync::Mutex::new(None);
 static SR_BOOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 检索卡关闭时间（秒，0 = 没关过/正开着）：空闲到点就把索引从内存卸载
+static SR_CLOSED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SR_LOADING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SR_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SR_BUILDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -33101,7 +34351,7 @@ fn sr_sheet() -> RECT {
     }
 }
 /// 排序/聚合方式：0 相关度（默认）· 1 时间倒序 · 2 目录聚合
-const SR_SORT_NAMES: [&str; 2] = ["相关度", "时间"];
+const SR_SORT_NAMES: [&str; 5] = ["相关度", "时间", "名称", "大小", "路径"];
 
 /// 「常用文件」筛选：0 = 全部；名字会显示在下拉里
 const SR_TYPES: [(&str, &[&str]); 10] = [
@@ -33138,12 +34388,69 @@ fn sr_type_ok(path: &str, t: u8) -> bool {
     exts.iter().any(|x| *x == ext)
 }
 
-fn sr_type_label(t: u8) -> &'static str {
-    if t == 0 {
-        "常用文件"
-    } else {
-        SR_TYPES.get(t as usize).map(|x| x.0).unwrap_or("常用文件")
+/// 类型组：空 = 全部；多选 = 组内任一匹配
+fn sr_types_ok(path: &str, types: &[u8]) -> bool {
+    types.is_empty() || types.iter().any(|t| sr_type_ok(path, *t))
+}
+
+fn sr_types_label(types: &[u8]) -> String {
+    match types {
+        [] => "常用文件".to_string(),
+        [t] => SR_TYPES.get(*t as usize).map(|x| x.0).unwrap_or("常用文件").to_string(),
+        _ => format!("常用文件·{}", types.len()),
     }
+}
+
+/// 筛选面板三组选项（0 = 不限）
+const SR_FTIME: [&str; 4] = ["不限", "今天", "近 7 天", "近 30 天"];
+const SR_FSIZE: [&str; 4] = ["不限", "< 100KB", "100KB–10MB", "> 10MB"];
+const SR_FSCOPE: [&str; 3] = ["不限", "只看文件", "只看文件夹"];
+
+fn sr_filter_n(st: &State) -> usize {
+    (st.sr_ftime != 0) as usize + (st.sr_fsize != 0) as usize + (st.sr_fscope != 0) as usize
+}
+
+/// 今天 0 点（本地时区）的 unix 秒：用本地「当天已过秒数」反推，跨日/时区都稳
+fn sr_day_start() -> u64 {
+    unsafe {
+        let lt = GetLocalTime();
+        let sod = lt.wHour as u64 * 3600 + lt.wMinute as u64 * 60 + lt.wSecond as u64;
+        (unix_now() as u64).saturating_sub(sod)
+    }
+}
+
+fn sr_filter_ok(st: &State, h: &FileHit) -> bool {
+    match st.sr_fscope {
+        1 if h.is_dir => return false,
+        2 if !h.is_dir => return false,
+        _ => {}
+    }
+    if st.sr_ftime != 0 {
+        let now = unix_now() as u64;
+        let lim = match st.sr_ftime {
+            1 => sr_day_start(),
+            2 => now.saturating_sub(7 * 86400),
+            _ => now.saturating_sub(30 * 86400),
+        };
+        if (h.mtime as u64) < lim {
+            return false;
+        }
+    }
+    if st.sr_fsize != 0 {
+        // 文件夹没有有意义的体积，大小筛选下只看文件
+        if h.is_dir {
+            return false;
+        }
+        let ok = match st.sr_fsize {
+            1 => h.size_kb < 100,
+            2 => (100..=10240).contains(&h.size_kb),
+            _ => h.size_kb > 10240,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
 }
 
 fn sr_chars(s: &str) -> usize {
@@ -33234,8 +34541,16 @@ unsafe fn sr_caret_x(st: &State, idx: usize) -> i32 {
 unsafe fn sr_type_chip_rect(dc: HDC, st: &State) -> RECT {
     let chips = sr_chip_rects(dc, st);
     let x = chips.last().map(|(r, _)| r.right + 6).unwrap_or(sr_chips_rect().left);
-    let w = s_text_w(dc, sr_type_label(st.sr_type), st.cf_small) + 20;
+    let w = s_text_w(dc, &sr_types_label(&st.sr_types), st.cf_small) + 20;
     RECT { left: x, top: sr_chips_rect().top, right: x + w, bottom: sr_chips_rect().bottom }
+}
+
+/// 「筛选」胶囊（排在类型胶囊右侧）
+unsafe fn sr_filter_chip_rect(dc: HDC, st: &State) -> RECT {
+    let tr = sr_type_chip_rect(dc, st);
+    // 宽度按「筛选 3」预留：生效后胶囊/面板都不位移，避免鼠标下的面板跳走
+    let w = s_text_w(dc, "筛选 3", st.cf_small) + 20;
+    RECT { left: tr.right + 6, top: tr.top, right: tr.right + 6 + w, bottom: tr.bottom }
 }
 
 /// 「胶囊 + 缝隙 + 面板」的整块热区：鼠标从胶囊移向面板的 6px 缝里不能判成离开
@@ -33268,9 +34583,57 @@ unsafe fn sr_type_panel_rects(dc: HDC, st: &State) -> (RECT, Vec<(RECT, u8)>) {
     (panel, items)
 }
 
+/// 筛选面板：三组横排小胶囊 + 底部「清除筛选」；条目带 (组 0/1/2，值)，清除 = 组 9
+unsafe fn sr_filter_panel_rects(dc: HDC, st: &State) -> (RECT, Vec<(RECT, u8, u8)>) {
+    let chip = sr_filter_chip_rect(dc, st);
+    let label_w = s_text_w(dc, "时间", st.cf_small) + 12;
+    let pad = 10;
+    let item_h = 22;
+    let row_h = 28;
+    let mut inner = 0;
+    for names in [&SR_FTIME[..], &SR_FSIZE[..], &SR_FSCOPE[..]] {
+        let mut w = 0;
+        for (i, n) in names.iter().enumerate() {
+            w += s_text_w(dc, n, st.cf_small) + 16 + if i > 0 { 4 } else { 0 };
+        }
+        inner = inner.max(w);
+    }
+    let w = label_w + inner + pad * 2;
+    let sheet = sr_sheet();
+    let right = chip.right.min(sheet.right - 6);
+    let left = (right - w).max(sheet.left + 6);
+    let mut items = Vec::new();
+    let mut y = chip.bottom + 6 + pad;
+    for (g, names) in [&SR_FTIME[..], &SR_FSIZE[..], &SR_FSCOPE[..]].iter().enumerate() {
+        let mut x = left + pad + label_w;
+        for (v, n) in names.iter().enumerate() {
+            let iw = s_text_w(dc, n, st.cf_small) + 16;
+            items.push((RECT { left: x, top: y, right: x + iw, bottom: y + item_h }, g as u8, v as u8));
+            x += iw + 4;
+        }
+        y += row_h;
+    }
+    items.push((RECT { left: left + pad, top: y + 2, right: right - pad, bottom: y + 24 }, 9, 0));
+    let panel = RECT { left, top: chip.bottom + 6, right, bottom: y + 24 + pad };
+    (panel, items)
+}
+
+/// 「筛选胶囊 + 缝隙 + 面板」的整块热区
+unsafe fn sr_filter_zone(dc: HDC, st: &State) -> RECT {
+    let chip = sr_filter_chip_rect(dc, st);
+    let (panel, _) = sr_filter_panel_rects(dc, st);
+    RECT {
+        left: chip.left.min(panel.left) - 2,
+        top: chip.top - 2,
+        right: chip.right.max(panel.right) + 2,
+        bottom: panel.bottom + 2,
+    }
+}
+
 fn sr_input_rect() -> RECT {
     let s = sr_sheet();
-    RECT { left: s.left + 12, top: s.top + 8, right: s.right - 96, bottom: s.top + 46 }
+    // 用户 2026-11-27：搜索框没必要占满整行
+    RECT { left: s.left + 12, top: s.top + 8, right: s.left + 12 + 250, bottom: s.top + 46 }
 }
 fn sr_chips_rect() -> RECT {
     let s = sr_sheet();
@@ -33280,13 +34643,97 @@ fn sr_list_rect() -> RECT {
     let s = sr_sheet();
     RECT { left: s.left + 8, top: s.top + 84, right: s.right - 8, bottom: s.bottom - 8 }
 }
+/// 命中片段：把每个 token 在文本里的出现位置并成不重叠区间（ASCII 大小写不敏感）
+fn hl_spans(text: &str, toks: &[String]) -> Vec<(usize, usize)> {
+    if toks.is_empty() || text.is_empty() {
+        return Vec::new();
+    }
+    let lt = text.to_ascii_lowercase();
+    let mut rs: Vec<(usize, usize)> = Vec::new();
+    for t in toks {
+        if t.is_empty() {
+            continue;
+        }
+        let mut i = 0usize;
+        while let Some(p) = lt[i..].find(t.as_str()) {
+            let a = i + p;
+            rs.push((a, a + t.len()));
+            i = a + t.len();
+            if rs.len() > 64 {
+                break;
+            }
+        }
+    }
+    rs.sort();
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (a, b) in rs {
+        if let Some(last) = out.last_mut() {
+            if a <= last.1 {
+                last.1 = last.1.max(b);
+                continue;
+            }
+        }
+        out.push((a, b));
+    }
+    out
+}
+
+/// 带命中高亮的单行文字（左对齐；命中段垫一点底色）
+unsafe fn c_text_hl(
+    dc: HDC,
+    st: &State,
+    pal: &Pal,
+    text: &str,
+    r: RECT,
+    color: (u8, u8, u8),
+    font: HFONT,
+    toks: &[String],
+) {
+    if text.is_empty() {
+        return;
+    }
+    let spans = hl_spans(text, toks);
+    if spans.is_empty() {
+        c_text(dc, text, r, color, font, 0);
+        return;
+    }
+    let mut x = r.left;
+    let mut pos = 0usize;
+    for (a, b) in spans {
+        if a > pos {
+            let seg = &text[pos..a];
+            let w = s_text_w(st.c_lo_dc, seg, font);
+            c_text(dc, seg, RECT { left: x, top: r.top, right: x + w, bottom: r.bottom }, color, font, 0);
+            x += w;
+        }
+        let seg = &text[a..b];
+        let w = s_text_w(st.c_lo_dc, seg, font);
+        if w > 0 {
+            g_rrect_alpha(
+                dc,
+                RECT { left: x, top: r.top + 2, right: x + w, bottom: r.bottom - 2 },
+                3,
+                pal.ink,
+                28,
+            );
+            c_text(dc, seg, RECT { left: x, top: r.top, right: x + w, bottom: r.bottom }, pal.ink, font, 0);
+        }
+        x += w;
+        pos = b;
+    }
+    if pos < text.len() {
+        c_text(dc, &text[pos..], RECT { left: x, top: r.top, right: r.right, bottom: r.bottom }, color, font, 0);
+    }
+}
+
 /// 三颗排序胶囊的矩形（按文字宽度排，左对齐）
 unsafe fn sr_chip_rects(dc: HDC, st: &State) -> Vec<(RECT, u8)> {
     let r = sr_chips_rect();
     let mut x = r.left;
     let mut out = Vec::with_capacity(SR_SORT_NAMES.len());
     for (i, name) in SR_SORT_NAMES.iter().enumerate() {
-        let w = s_text_w(dc, name, st.cf_small) + 20;
+        let active = st.sr_sort == i as u8;
+        let w = s_text_w(dc, name, st.cf_small) + if active { 34 } else { 20 };
         out.push((RECT { left: x, top: r.top, right: x + w, bottom: r.bottom }, i as u8));
         x += w + 6;
     }
@@ -33296,14 +34743,59 @@ unsafe fn sr_chip_rects(dc: HDC, st: &State) -> Vec<(RECT, u8)> {
 /// 后台装载索引：有就先用（哪怕旧），再从后台重建并替换。
 fn search_index_boot() {
     if SR_BOOT.swap(true, Ordering::SeqCst) {
+        // 已经启动过：可能空闲时把索引卸载了 → 只装载（不重建、不全量重抽正文）
+        let need = SR_IDX.lock().map(|g| g.is_none()).unwrap_or(true);
+        if !need || SR_LOADING.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        std::thread::spawn(|| {
+            let idx = idx_load();
+            match idx {
+                Some(i) => {
+                    *SR_IDX.lock().unwrap_or_else(|e| e.into_inner()) = Some(i);
+                    SR_READY.store(true, Ordering::SeqCst);
+                    body_load();
+                }
+                None => {
+                    SR_BUILDING.store(true, Ordering::SeqCst);
+                    SR_SCANNED.store(0, Ordering::SeqCst);
+                    let (fresh, _st) = unsafe { idx_build_all() };
+                    let _ = idx_save(&fresh);
+                    *SR_IDX.lock().unwrap_or_else(|e| e.into_inner()) = Some(fresh);
+                    SR_BUILDING.store(false, Ordering::SeqCst);
+                    SR_READY.store(true, Ordering::SeqCst);
+                    body_build_all(None);
+                }
+            }
+            SR_LOADING.store(false, Ordering::SeqCst);
+            // 卸载期间监听攒下的变化，装好后补一轮
+            let has = IDX_CHANGED.lock().map(|v| !v.is_empty()).unwrap_or(false);
+            if has {
+                let mut guard = 0;
+                while IDX_SYNCING.swap(true, Ordering::SeqCst) {
+                    guard += 1;
+                    if guard > 600 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }
+                idx_sync_worker();
+            }
+            unsafe { post(WM_APP_IDXSYNCED, 0, 0); }
+        });
         return;
     }
+    SR_LOADING.store(true, Ordering::SeqCst);
     std::thread::spawn(|| {
         let now = unix_now() as u64;
         let mut idx = idx_load();
+        // 有实时监听兜着，整盘兜底重建从 7 天收到 **24 小时**（覆盖监听盲区）
         let stale = idx
             .as_ref()
-            .map(|i| now > i.built_at + 7 * 86400)
+            .map(|i| {
+                // 测试沙箱：拷来的旧索引别每次开机都整盘重建
+                std::env::var_os("PIPIE_IDX_NO_REBUILD").is_none() && now > i.built_at + 86400
+            })
             .unwrap_or(true);
         // ⚠️ 旧索引**先装上、先能搜**（Everything 那种「正在更新数据库、不能搜」正是这里做反了）；
         //    过期的旧数据在后台重建期间继续用，重建完再原子换掉。
@@ -33319,8 +34811,83 @@ fn search_index_boot() {
             *SR_IDX.lock().unwrap_or_else(|e| e.into_inner()) = Some(fresh);
             SR_BUILDING.store(false, Ordering::SeqCst);
             SR_READY.store(true, Ordering::SeqCst);
+            body_build_all(None);
         }
+        // 索引就绪后开启实时监听（几秒内增量补进来）
+        idx_watch_start();
+        // 正文索引：有就直接用（即使 built_at 对不上 —— 重建整盘索引不等于正文全失效，
+        // 全量重抽要走几十万文件、开机就吃满一个核）。只有正文缺失/为空才全量建。
+        let loaded = body_load();
+        let empty = BODY_DOCS.lock().map(|g| g.is_empty()).unwrap_or(true);
+        if loaded.is_none() || empty {
+            body_build_all(None);
+        }
+        SR_LOADING.store(false, Ordering::SeqCst);
     });
+}
+
+/// 空闲卸载：把 88 万条文件索引 + 正文索引从内存里放掉，回到几 MB。
+/// 监听线程继续跑，变化留在 IDX_CHANGED 里；下次打开检索时只装载、不重建。
+fn search_index_unload() {
+    // 有未落盘改动：先克隆一份交给后台写（卸载后写不丢），文件写失败极少见
+    if IDX_UNSAVED.load(Ordering::SeqCst) {
+        let snap = SR_IDX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .cloned();
+        if let Some(i) = snap {
+            IDX_UNSAVED.store(false, Ordering::SeqCst);
+            std::thread::spawn(move || {
+                let _ = idx_save(&i);
+            });
+        }
+    }
+    let mut g = SR_IDX.lock().unwrap_or_else(|e| e.into_inner());
+    if g.is_none() {
+        return;
+    }
+    *g = None;
+    drop(g);
+    BODY_DOCS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    BODY_READY.store(false, Ordering::SeqCst);
+    SR_READY.store(false, Ordering::SeqCst);
+    if std::env::var_os("PIPIE_IDXLOG").is_some() {
+        eprintln!("[idx] unloaded");
+    }
+}
+
+/// 有未落盘的索引改动 → 按 120s 限频异步写盘（卸载前先确保落盘，别丢）
+fn idx_maybe_save_async() {
+    if !IDX_UNSAVED.load(Ordering::SeqCst) {
+        return;
+    }
+    let now = unix_now() as u64;
+    let last = IDX_LAST_SAVE.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= 120
+        && IDX_LAST_SAVE.compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+    {
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(8));
+            let snap = {
+                let g = SR_IDX.lock().unwrap_or_else(|e| e.into_inner());
+                g.as_ref().cloned()
+            };
+            if let Some(i) = snap {
+                let _ = idx_save(&i);
+                IDX_UNSAVED.store(false, Ordering::SeqCst);
+            }
+        });
+    }
+}
+
+/// 索引是哪天建的（0 = 还没装）
+fn idx_built_at() -> u64 {
+    SR_IDX
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|i| i.built_at))
+        .unwrap_or(0)
 }
 
 fn sr_index_count() -> usize {
@@ -33334,7 +34901,9 @@ fn sr_index_count() -> usize {
 /// 列表里的一行：文件，或「目录聚合」下的目录头。
 #[derive(Clone)]
 struct SrRow {
-    kind: u8, // 0 = 文件, 1 = 目录头
+    kind: u8,
+    /// 正文命中片段（有就顶替第二行的路径）
+    snippet: Option<String>, // 0 = 文件, 1 = 目录头
     name: String,
     sub: String,
     path: String,
@@ -33347,62 +34916,56 @@ unsafe fn sr_rows_fill(st: &mut State) {
     st.sr_rows.clear();
     st.sr_sel = 0;
     st.sr_scroll = 0;
+    st.sr_multi.clear();
+    st.sr_ms_anchor = None;
     if st.sr_hits.is_empty() {
         return;
     }
     let mut hits = st.sr_hits.clone();
-    if st.sr_sort == 1 {
-        hits.sort_by(|a, b| b.mtime.cmp(&a.mtime).then(b.score.cmp(&a.score)));
-    }
-    if st.sr_sort == 2 {
-        // 目录聚合：只列目录（名字 + N 项 + 箭头）；展开的那个下面挂最多 4 个文件。
-        let mut groups: Vec<(String, Vec<FileHit>)> = Vec::new();
-        for h in hits {
-            let d = match h.path.rsplit_once('\\') {
-                Some((d, _)) => d.to_string(),
-                None => String::new(),
-            };
-            match groups.iter_mut().find(|(gd, _)| *gd == d) {
-                Some((_, v)) => v.push(h),
-                None => groups.push((d, vec![h])),
-            }
-        }
-        let open = st.sr_dir_open.clone();
-        for (d, v) in groups {
-            let cnt = v.len() as u32;
-            let dname = d.rsplit_once('\\').map(|(_, n)| n).unwrap_or(&d).to_string();
-            st.sr_rows.push(SrRow {
-                kind: 1,
-                name: if dname.is_empty() { d.clone() } else { dname },
-                sub: d.clone(),
-                path: d.clone(),
-                mtime: v.first().map(|h| h.mtime).unwrap_or(0),
-                size_kb: 0,
-                count: cnt,
-            });
-            if open.as_deref() == Some(d.as_str()) {
-                for h in v.into_iter().take(4) {
-                    st.sr_rows.push(SrRow {
-                        kind: 2,
-                        name: h.name,
-                        sub: String::new(),
-                        path: h.path,
-                        mtime: h.mtime,
-                        size_kb: h.size_kb,
-                        count: 0,
-                    });
+    let desc = st.sr_sort_dir;
+    match st.sr_sort {
+        1 => {
+            hits.sort_by(|a, b| {
+                if desc {
+                    b.mtime.cmp(&a.mtime).then(b.score.cmp(&a.score))
+                } else {
+                    a.mtime.cmp(&b.mtime).then(b.score.cmp(&a.score))
                 }
-            }
-            if st.sr_rows.len() >= 240 {
-                break;
-            }
+            });
         }
-        return;
+        2 => {
+            hits.sort_by(|a, b| {
+                let k = a.name.to_lowercase().cmp(&b.name.to_lowercase());
+                if desc { k.reverse() } else { k }.then(b.score.cmp(&a.score))
+            });
+        }
+        3 => {
+            hits.sort_by(|a, b| {
+                let k = a.size_kb.cmp(&b.size_kb);
+                if desc { k.reverse() } else { k }.then(b.score.cmp(&a.score))
+            });
+        }
+        4 => {
+            hits.sort_by(|a, b| {
+                let k = a.path.to_lowercase().cmp(&b.path.to_lowercase());
+                if desc { k.reverse() } else { k }.then(b.score.cmp(&a.score))
+            });
+        }
+        _ => {
+            hits.sort_by(|a, b| {
+                if desc {
+                    a.score.cmp(&b.score).then(b.mtime.cmp(&a.mtime))
+                } else {
+                    b.score.cmp(&a.score).then(b.mtime.cmp(&a.mtime))
+                }
+            });
+        }
     }
     for h in hits {
         let dir = h.path.rsplit_once('\\').map(|(d, _)| d.to_string()).unwrap_or_default();
         st.sr_rows.push(SrRow {
-            kind: 0,
+            kind: if h.is_dir { 3 } else { 0 },
+            snippet: h.snippet.clone(),
             name: h.name,
             sub: dir,
             path: h.path,
@@ -33427,14 +34990,37 @@ unsafe fn sr_apply(st: &mut State) {
     let hits = {
         let g = SR_IDX.lock().unwrap_or_else(|e| e.into_inner());
         match g.as_ref() {
-            Some(idx) => idx_search(idx, &q, SR_LIMIT, unix_now() as u32),
+            Some(idx) => {
+                // 有筛选时多取一些，避免先截断再筛掉导致结果不足
+                let lim = if sr_filter_n(st) > 0 || !st.sr_types.is_empty() { SR_LIMIT * 4 } else { SR_LIMIT };
+                idx_search(idx, &q, lim, unix_now() as u32)
+            }
             None => Vec::new(),
         }
     };
     let mut hits = hits;
-    if st.sr_type != 0 {
-        hits.retain(|h| sr_type_ok(&h.path, st.sr_type));
+    if !st.sr_types.is_empty() {
+        hits.retain(|h| sr_types_ok(&h.path, &st.sr_types));
     }
+    // 正文命中（名字没搜到、但内容里有的文档）
+    if BODY_READY.load(Ordering::Relaxed) && q.chars().count() >= 2 && hits.len() < 30 {
+        let toks: Vec<String> = q.split_whitespace().map(|t| t.to_lowercase()).collect();
+        if !toks.is_empty() {
+            let excl: std::collections::HashSet<String> =
+                hits.iter().map(|h| h.path.to_lowercase()).collect();
+            let mut bh = body_search(&toks, &excl, 60);
+            if !bh.is_empty() {
+                hits.append(&mut bh);
+                hits.sort_by(|a, b| b.score.cmp(&a.score).then(b.mtime.cmp(&a.mtime)));
+                hits.truncate(SR_LIMIT);
+            }
+        }
+    }
+    // 筛选面板：三组之间同时满足（类型组已在上面按「任一」过滤）
+    if sr_filter_n(st) > 0 {
+        hits.retain(|h| sr_filter_ok(st, h));
+    }
+    hits.truncate(SR_LIMIT);
     st.sr_hits = hits;
     st.sr_note = format!("{:.0}ms", t0.elapsed().as_secs_f32() * 1000.0);
     sr_rows_fill(st);
@@ -33502,6 +35088,16 @@ fn sr_fmt_size(kb: u32) -> String {
 
 unsafe fn search_draw(st: &mut State, dc: HDC) {
     let pal = pal_of(st.glass_liquid);
+    // 命中高亮用的 token（空查询 = 不高亮）
+    let hl_toks: Vec<String> = if st.sr_q.trim().is_empty() {
+        Vec::new()
+    } else {
+        st.sr_q
+            .to_lowercase()
+            .split_whitespace()
+            .map(|t| t.to_string())
+            .collect()
+    };
     let frost = !st.card_bg.is_empty();
     let s = sr_sheet();
     if frost {
@@ -33517,16 +35113,32 @@ unsafe fn search_draw(st: &mut State, dc: HDC) {
         g_rrect(dc, s, CL_RAD, pal.paper, Some(mixc(pal.edge, pal.ink, 0.18)), 1);
     }
     // 右上角只留索引规模；输入框与它同一行
+    // 用户 2026-11-27：文件总数没意义 → 显示索引用的是什么时候的数据
     let info = if !SR_READY.load(Ordering::Relaxed) {
         String::from("准备索引…")
     } else if SR_BUILDING.load(Ordering::Relaxed) {
-        format!("建索引中 · {}", SR_SCANNED.load(Ordering::Relaxed) / 1000)
+        format!("更新索引中 · {}", SR_SCANNED.load(Ordering::Relaxed) / 1000)
+    } else if BODY_BUILDING.load(Ordering::Relaxed) {
+        format!(
+            "正文索引 {}/{}",
+            BODY_PROGRESS.load(Ordering::Relaxed) / 1000,
+            BODY_TOTAL.load(Ordering::Relaxed) / 1000
+        )
+    } else if IDX_SYNCING.load(Ordering::Relaxed) {
+        String::from("索引：同步中…")
+    } else if IDX_WATCHERS.load(Ordering::Relaxed) > 0 {
+        String::from("索引：实时")
     } else {
-        let n = sr_index_count();
-        if n >= 10_000 {
-            format!("{:.0} 万文件", n as f64 / 10_000.0)
+        let b = idx_built_at();
+        let days = if b == 0 {
+            -1
         } else {
-            format!("{n} 个文件")
+            ((unix_now() as u64).saturating_sub(b) / 86400) as i32
+        };
+        match days {
+            -1 => String::from("索引：未知"),
+            0 => String::from("索引：今天更新"),
+            d => format!("索引：{d} 天前"),
         }
     };
     let ir = sr_input_rect();
@@ -33574,21 +35186,39 @@ unsafe fn search_draw(st: &mut State, dc: HDC) {
         let bg = if on { pal.ink } else { mixc(pal.paper, pal.ink, 0.10) };
         let fg = if on { pal.paper } else { mixc(pal.edge, pal.ink, 0.45) };
         g_rrect_alpha(dc, r, (r.bottom - r.top) / 2, bg, 255);
-        c_text(dc, SR_SORT_NAMES[idx as usize], r, fg, st.cf_small, 1);
+        let label = if on {
+            format!("{} {}", SR_SORT_NAMES[idx as usize], if st.sr_sort_dir { "↓" } else { "↑" })
+        } else {
+            SR_SORT_NAMES[idx as usize].to_string()
+        };
+        c_text(dc, &label, r, fg, st.cf_small, 1);
     }
-    // 「常用文件」：选了类型就显示类型名（再点可清掉）
+    // 「常用文件」：多选类型（空 = 全部）；「筛选」：时间/大小/范围
     {
         let tr = sr_type_chip_rect(st.c_lo_dc, st);
-        let on = st.sr_type != 0;
+        let on = !st.sr_types.is_empty();
         let bg = if on { pal.ink } else if st.sr_type_open { mixc(pal.paper, pal.ink, 0.16) } else { mixc(pal.paper, pal.ink, 0.10) };
         let fg = if on { pal.paper } else { mixc(pal.edge, pal.ink, 0.45) };
         g_rrect_alpha(dc, tr, (tr.bottom - tr.top) / 2, bg, 255);
-        c_text(dc, sr_type_label(st.sr_type), tr, fg, st.cf_small, 1);
+        c_text(dc, &sr_types_label(&st.sr_types), tr, fg, st.cf_small, 1);
+
+        let fr = sr_filter_chip_rect(st.c_lo_dc, st);
+        let n = sr_filter_n(st);
+        let on = n > 0;
+        let bg = if on { pal.ink } else if st.sr_fopen { mixc(pal.paper, pal.ink, 0.16) } else { mixc(pal.paper, pal.ink, 0.10) };
+        let fg = if on { pal.paper } else { mixc(pal.edge, pal.ink, 0.45) };
+        g_rrect_alpha(dc, fr, (fr.bottom - fr.top) / 2, bg, 255);
+        let label = if n == 0 { "筛选".to_string() } else { format!("筛选 {n}") };
+        c_text(dc, &label, fr, fg, st.cf_small, 1);
     }
     // 行号计数放胶囊行右侧（省掉一整条底栏）
     if !st.sr_rows.is_empty() {
         let cr = sr_chips_rect();
-        let cnt = format!("{} / {}", st.sr_sel.min(st.sr_rows.len() - 1) + 1, st.sr_rows.len());
+        let cnt = if st.sr_multi.is_empty() {
+            format!("{} / {}", st.sr_sel.min(st.sr_rows.len() - 1) + 1, st.sr_rows.len())
+        } else {
+            format!("已选 {}", st.sr_multi.len())
+        };
         c_text(dc, &cnt, cr, mixc(pal.edge, pal.ink, 0.30), st.cf_small, 2);
     }
 
@@ -33598,8 +35228,12 @@ unsafe fn search_draw(st: &mut State, dc: HDC) {
     if n == 0 {
         if !q.trim().is_empty() || !SR_READY.load(Ordering::Relaxed) {
             let hint = RECT { left: lr.left, top: lr.top + 36, right: lr.right, bottom: lr.top + 60 };
-            let msg = if !SR_READY.load(Ordering::Relaxed) {
+            let msg = if SR_LOADING.load(Ordering::Relaxed) {
+                "正在装载索引…"
+            } else if !SR_READY.load(Ordering::Relaxed) {
                 "索引还没建好，正在扫描全盘…"
+            } else if sr_filter_n(st) > 0 || !st.sr_types.is_empty() {
+                "没有匹配 · 试试放宽筛选条件"
             } else {
                 "没有匹配 · 试试用空格拆成多个关键词"
             };
@@ -33643,6 +35277,10 @@ unsafe fn search_draw(st: &mut State, dc: HDC) {
                 g_rrect_alpha(dc, r, 8, pal.ink, 14);
                 g_rrect_stroke(dc, r, 8, mixc(pal.edge, pal.ink, 0.20), 1);
             }
+            if st.sr_multi.contains(&i) {
+                g_rrect_alpha(dc, r, 8, pal.ink, 26);
+                g_rrect_stroke(dc, r, 8, mixc(pal.ink, pal.paper, 0.30), 1);
+            }
             if row.kind == 1 {
                 // 目录头：▸/▾ + 名字 + N 项，下面是完整路径
                 let cy = (r.top + r.bottom) / 2;
@@ -33665,29 +35303,48 @@ unsafe fn search_draw(st: &mut State, dc: HDC) {
                 c_line(dc, r.left + 22, r.top, r.left + 22, r.bottom, 1, mixc(pal.paper, pal.ink, 0.16));
                 let name_r = RECT { left: r.left + 30, top: r.top + 1, right: r.right - 90, bottom: r.top + 21 };
                 c_text(dc, &row.name, name_r, pal.ink, st.cf_note, 0);
-                let meta = format!("{} · {}", sr_fmt_date(row.mtime), sr_fmt_size(row.size_kb));
-                let meta_r = RECT { left: r.right - 118, top: r.top + 6, right: r.right - 12, bottom: r.top + 24 };
-                c_text(dc, &meta, meta_r, mixc(pal.edge, pal.ink, 0.30), st.cf_small, 2);
+                if st.sr_row_hover != Some(i) {
+                    let meta = format!("{} · {}", sr_fmt_date(row.mtime), sr_fmt_size(row.size_kb));
+                    let meta_r = RECT { left: r.right - 118, top: r.top + 6, right: r.right - 12, bottom: r.top + 24 };
+                    c_text(dc, &meta, meta_r, mixc(pal.edge, pal.ink, 0.30), st.cf_small, 2);
+                }
             } else {
                 let name_r = RECT { left: r.left + 12, top: r.top + 3, right: r.right - 90, bottom: r.top + 23 };
-                c_text(dc, &row.name, name_r, pal.ink, st.cf_note, 0);
+                c_text_hl(dc, st, &pal, &row.name, name_r, pal.ink, st.cf_note, &hl_toks);
                 let sub_r = RECT { left: r.left + 12, top: r.top + 22, right: r.right - 78, bottom: r.top + 40 };
-                c_text(dc, &row.sub, sub_r, mixc(pal.edge, pal.ink, 0.34), st.cf_small, 0);
-                let date_r = RECT { left: r.right - 86, top: r.top + 5, right: r.right - 12, bottom: r.top + 22 };
-                c_text(dc, &sr_fmt_date(row.mtime), date_r, mixc(pal.edge, pal.ink, 0.30), st.cf_small, 2);
-                let size_r = RECT { left: r.right - 70, top: r.top + 22, right: r.right - 12, bottom: r.top + 40 };
-                c_text(dc, &sr_fmt_size(row.size_kb), size_r, mixc(pal.edge, pal.ink, 0.30), st.cf_small, 2);
+                let sub_txt = row.snippet.as_deref().unwrap_or(row.sub.as_str());
+                let sub_col = if row.snippet.is_some() { mixc(pal.edge, pal.ink, 0.46) } else { mixc(pal.edge, pal.ink, 0.34) };
+                c_text_hl(dc, st, &pal, sub_txt, sub_r, sub_col, st.cf_small, &hl_toks);
+                if st.sr_row_hover != Some(i) {
+                    let date_r = RECT { left: r.right - 86, top: r.top + 5, right: r.right - 12, bottom: r.top + 22 };
+                    c_text(dc, &sr_fmt_date(row.mtime), date_r, mixc(pal.edge, pal.ink, 0.30), st.cf_small, 2);
+                    let size_r = RECT { left: r.right - 70, top: r.top + 22, right: r.right - 12, bottom: r.top + 40 };
+                    let size_txt = if row.kind == 3 { "文件夹".to_string() } else { sr_fmt_size(row.size_kb) };
+                    c_text(dc, &size_txt, size_r, mixc(pal.edge, pal.ink, 0.30), st.cf_small, 2);
+                }
+            }
+            // hover 行右侧浮出「打开目录」小按钮（不悬浮完全看不见，不干扰列表）
+            if st.sr_row_hover == Some(i) && row.kind != 1 {
+                let br = sr_folder_btn_rect(r);
+                if st.sr_btn_hover {
+                    g_rrect_alpha(dc, br, 6, pal.ink, 255);
+                    c_text(dc, "打开目录", br, pal.paper, st.cf_small, 1);
+                } else {
+                    g_rrect_alpha(dc, br, 6, pal.paper, 255);
+                    g_rrect_stroke(dc, br, 6, mixc(pal.edge, pal.ink, 0.18), 1);
+                    c_text(dc, "打开目录", br, mixc(pal.edge, pal.ink, 0.55), st.cf_small, 1);
+                }
             }
             y += rh;
         }
     }
-    // 类型下拉最后画（盖在列表上面）
+    // 类型下拉最后画（盖在列表上面）；「全部」= 没有选中任何类型
     if st.sr_type_open {
         let (panel, items) = sr_type_panel_rects(st.c_lo_dc, st);
         g_shadow(dc, panel, 10, &pal);
         g_rrect(dc, panel, 10, pal.paper, Some(mixc(pal.edge, pal.ink, 0.16)), 1);
         for (r, i) in items {
-            let on = st.sr_type == i;
+            let on = if i == 0 { st.sr_types.is_empty() } else { st.sr_types.contains(&i) };
             let hv = st.sr_type_hover == Some(i as usize);
             if on || hv {
                 g_rrect_alpha(
@@ -33700,6 +35357,47 @@ unsafe fn search_draw(st: &mut State, dc: HDC) {
             }
             let fg = if on { pal.ink } else { mixc(pal.edge, pal.ink, 0.45) };
             c_text(dc, SR_TYPES[i as usize].0, r, fg, st.cf_small, 1);
+        }
+    }
+    // 筛选面板（时间/大小/范围 + 清除）
+    if st.sr_fopen {
+        let (panel, items) = sr_filter_panel_rects(st.c_lo_dc, st);
+        g_shadow(dc, panel, 10, &pal);
+        g_rrect(dc, panel, 10, pal.paper, Some(mixc(pal.edge, pal.ink, 0.16)), 1);
+        let mut tops = [0i32; 3];
+        for (r, g, _) in &items {
+            if (*g as usize) < 3 && tops[*g as usize] == 0 {
+                tops[*g as usize] = r.top;
+            }
+        }
+        for (gi, name) in ["时间", "大小", "范围"].iter().enumerate() {
+            let lr = RECT { left: panel.left + 10, top: tops[gi] + 2, right: panel.left + 40, bottom: tops[gi] + 22 };
+            c_text(dc, name, lr, mixc(pal.edge, pal.ink, 0.38), st.cf_small, 0);
+        }
+        for (r, g, v) in items {
+            let key = if g == 9 { 999 } else { g as usize * 16 + v as usize };
+            let hv = st.sr_fhover == Some(key);
+            if g == 9 {
+                let on = sr_filter_n(st) > 0;
+                if hv && on {
+                    g_rrect_alpha(dc, r, 6, pal.ink, 14);
+                }
+                let fg = if on { mixc(pal.edge, pal.ink, 0.55) } else { mixc(pal.edge, pal.ink, 0.26) };
+                c_text(dc, "清除筛选", r, fg, st.cf_small, 1);
+                continue;
+            }
+            let cur = match g {
+                0 => st.sr_ftime,
+                1 => st.sr_fsize,
+                _ => st.sr_fscope,
+            };
+            let on = cur == v;
+            if on || hv {
+                g_rrect_alpha(dc, r, 6, pal.ink, if on { 30 } else { 14 });
+            }
+            let fg = if on { pal.ink } else { mixc(pal.edge, pal.ink, 0.45) };
+            let name = [&SR_FTIME[..], &SR_FSIZE[..], &SR_FSCOPE[..]][g as usize][v as usize];
+            c_text(dc, name, r, fg, st.cf_small, 1);
         }
     }
 }
@@ -33718,6 +35416,23 @@ fn sr_row_at(st: &State, x: i32, y: i32) -> Option<usize> {
         }
         yy += h;
         if yy > lr.bottom {
+            break;
+        }
+    }
+    None
+}
+
+/// 第 i 行的矩形（绘制/命中共用；行高不一致，逐行累加）
+fn sr_row_rect_at(st: &State, i: usize) -> Option<RECT> {
+    let lr = sr_list_rect();
+    let mut yy = lr.top;
+    for j in st.sr_scroll..st.sr_rows.len() {
+        let h = sr_row_h(&st.sr_rows[j]);
+        if j == i {
+            return Some(RECT { left: lr.left, top: yy, right: lr.right, bottom: yy + h - 4 });
+        }
+        yy += h;
+        if yy > lr.bottom + 40 {
             break;
         }
     }
@@ -33782,6 +35497,7 @@ unsafe fn open_search(st: &mut State) {
     }
     close_clip(st);
     close_note(st);
+    SR_CLOSED_AT.store(0, Ordering::SeqCst);
     search_index_boot();
     let hwnd = HWND(h as *mut c_void);
     st.sr_shown = true;
@@ -33791,8 +35507,19 @@ unsafe fn open_search(st: &mut State) {
     st.sr_caret = 0;
     st.sr_anchor = 0;
     st.sr_drag = false;
+    st.sr_press = None;
+    st.sr_row_hover = None;
+    st.sr_btn_hover = false;
+    st.sr_types.clear();
     st.sr_type_open = false;
     st.sr_type_hover = None;
+    st.sr_tpin = false;
+    st.sr_fopen = false;
+    st.sr_fhover = None;
+    st.sr_fpin = false;
+    st.sr_ftime = 0;
+    st.sr_fsize = 0;
+    st.sr_fscope = 0;
     st.sr_hits.clear();
     st.sr_sel = 0;
     st.sr_scroll = 0;
@@ -33820,6 +35547,7 @@ unsafe fn close_search(st: &mut State) {
     if !st.sr_shown {
         return;
     }
+    SR_CLOSED_AT.store(unix_now() as u64, Ordering::SeqCst);
     preview_close(st);
     st.sr_shown = false;
     st.card_bg.clear();
@@ -33835,6 +35563,149 @@ unsafe fn close_search(st: &mut State) {
 
 unsafe fn search_present(st: &mut State) {
     card_present(st, Card::Search);
+}
+
+// ── 系统右键菜单（和资源管理器一模一样的那个）──
+//
+// 走 IShellFolder::GetUIObjectOf(IContextMenu) + TrackPopupMenuEx；菜单弹出期间
+// 子菜单/自绘项会给我们发 WM_INITMENUPOPUP/WM_DRAWITEM…，要转给 IContextMenu2。
+static SHELL_CM2: AtomicIsize = AtomicIsize::new(0);
+/// 我们自己往系统右键菜单里追加的命令（> 0x7FFF，和 shell 的 verb 号错开）
+const SR_MENU_REVEAL: usize = 0x8001;
+
+unsafe fn shell_context_menu(hwnd: HWND, path: &str, sx: i32, sy: i32) {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+    use windows::Win32::UI::Shell::{
+        IShellFolder, IContextMenu, IContextMenu2, CMINVOKECOMMANDINFO, CMF_NORMAL,
+        SHBindToParent, SHParseDisplayName,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreatePopupMenu, DestroyMenu, TrackPopupMenuEx, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    };
+    let w = wide(path);
+    let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+    if SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut pidl, 0, None).is_err() || pidl.is_null() {
+        return;
+    }
+    let mut child: *mut ITEMIDLIST = std::ptr::null_mut();
+    let parent: IShellFolder = match SHBindToParent(pidl, Some(&mut child)) {
+        Ok(x) => x,
+        Err(_) => {
+            CoTaskMemFree(Some(pidl as *const c_void));
+            return;
+        }
+    };
+    let cm: IContextMenu = match parent.GetUIObjectOf(hwnd, &[child], None) {
+        Ok(x) => x,
+        Err(_) => {
+            CoTaskMemFree(Some(pidl as *const c_void));
+            return;
+        }
+    };
+    let hmenu = match CreatePopupMenu() {
+        Ok(h) => h,
+        Err(_) => {
+            CoTaskMemFree(Some(pidl as *const c_void));
+            return;
+        }
+    };
+    let _ = cm.QueryContextMenu(hmenu, 0, 1, 0x7FFF, CMF_NORMAL);
+    // 系统菜单对普通文件没有"打开所在目录"（只有 .lnk 有），自己补一条
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            AppendMenuW, MF_SEPARATOR, MF_STRING,
+        };
+        let label = wide("打开所在目录");
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(hmenu, MF_STRING, SR_MENU_REVEAL, PCWSTR(label.as_ptr()));
+    }
+    let cm2: Option<IContextMenu2> = windows::core::Interface::cast(&cm).ok();
+    if let Some(c2) = &cm2 {
+        SHELL_CM2.store(windows::core::Interface::as_raw(c2) as isize, Ordering::SeqCst);
+    }
+    let cmd = TrackPopupMenuEx(
+        hmenu,
+        (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
+        sx,
+        sy,
+        hwnd,
+        None,
+    );
+    SHELL_CM2.store(0, Ordering::SeqCst);
+    if cmd.0 != 0 {
+        let id = cmd.0 as usize;
+        if id == SR_MENU_REVEAL {
+            // 我们自己追加的那条：在资源管理器里选中它
+            let _ = sr_open_hit(path, true);
+            let _ = DestroyMenu(hmenu);
+            CoTaskMemFree(Some(pidl as *const c_void));
+            return;
+        }
+        let info = CMINVOKECOMMANDINFO {
+            cbSize: std::mem::size_of::<CMINVOKECOMMANDINFO>() as u32,
+            fMask: 0,
+            hwnd,
+            // MAKEINTRESOURCE(id - 首条命令号)
+            lpVerb: windows::core::PCSTR((id - 1) as *const u8),
+            ..Default::default()
+        };
+        let _ = cm.InvokeCommand(&info);
+    }
+    let _ = DestroyMenu(hmenu);
+    CoTaskMemFree(Some(pidl as *const c_void));
+}
+
+// ── 拖出文件（拖到微信 / 桌面 = 标准 CF_HDROP）──
+use windows::Win32::System::Ole::{IDropSource, IDropSource_Impl};
+
+#[windows_core::implement(IDropSource)]
+struct FileDragSource;
+
+impl IDropSource_Impl for FileDragSource_Impl {
+    fn QueryContinueDrag(
+        &self,
+        fescapepressed: windows::Win32::Foundation::BOOL,
+        grfkeystate: windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS,
+    ) -> windows::core::HRESULT {
+        if fescapepressed.as_bool() {
+            return windows::Win32::Foundation::DRAGDROP_S_CANCEL;
+        }
+        if grfkeystate.0 & 1 == 0 {
+            // 松开左键 = 放下
+            return windows::Win32::Foundation::DRAGDROP_S_DROP;
+        }
+        windows::Win32::Foundation::S_OK
+    }
+    fn GiveFeedback(&self, _dweffect: windows::Win32::System::Ole::DROPEFFECT) -> windows::core::HRESULT {
+        windows::Win32::Foundation::DRAGDROP_S_USEDEFAULTCURSORS
+    }
+}
+
+unsafe fn start_file_drag(path: &str) {
+    use windows::Win32::System::Com::IDataObject;
+    use windows::Win32::System::Ole::{
+        DoDragDrop, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, IDropSource,
+    };
+    use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName, BHID_DataObject};
+    let w = wide(path);
+    let item: IShellItem = match SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None) {
+        Ok(x) => x,
+        Err(_) => return,
+    };
+    let data: IDataObject = match item.BindToHandler(None, &BHID_DataObject) {
+        Ok(x) => x,
+        Err(_) => return,
+    };
+    let src: IDropSource = FileDragSource.into();
+    let mut eff = DROPEFFECT(0);
+    let _ = DoDragDrop(
+        &data,
+        &src,
+        DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
+        &mut eff,
+    );
+    let _ = eff;
 }
 
 unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -33867,27 +35738,86 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         WM_LBUTTONDOWN => {
             let st = state_of(hwnd);
             let (x, y) = (lx(), ly());
-            // 类型下拉：先吃点击（选一个类型 / 点热区外才收起）
-            if st.sr_type_open {
-                let (panel, items) = sr_type_panel_rects(st.c_lo_dc, st);
-                let zone = sr_type_zone(st.c_lo_dc, st);
-                if in_rect(zone, x, y) || in_rect(panel, x, y) {
-                    if let Some((_, i)) = items.into_iter().find(|(r, _)| in_rect(*r, x, y)) {
-                        st.sr_type = i;
-                        st.sr_type_open = false;
-                        st.sr_type_hover = None;
+            // 筛选面板：先吃点击（点条目生效 / 点热区外才收起）
+            if st.sr_fopen {
+                let (panel, items) = sr_filter_panel_rects(st.c_lo_dc, st);
+                let zone = sr_filter_zone(st.c_lo_dc, st);
+                let fchip = sr_filter_chip_rect(st.c_lo_dc, st);
+                let chips = sr_chips_rect();
+                let in_chips_row = y >= chips.top && y <= chips.bottom;
+                let on_fchip = in_chips_row && in_rect(fchip, x, y);
+                if on_fchip {
+                    // 面板开着时点胶囊 = 收起（不再落回下面被「重新打开」）
+                    st.sr_fopen = false;
+                    st.sr_fpin = false;
+                    st.sr_fhover = None;
+                    search_present(st);
+                    return LRESULT(0);
+                }
+                // 胶囊行里的其它胶囊：不吞，交给下面的胶囊逻辑；面板内/缝隙：吞
+                let eat = in_rect(panel, x, y) || (!in_chips_row && in_rect(zone, x, y));
+                if eat {
+                    if let Some((_, g, v)) = items.into_iter().find(|(r, _, _)| in_rect(*r, x, y)) {
+                        match g {
+                            9 => {
+                                st.sr_ftime = 0;
+                                st.sr_fsize = 0;
+                                st.sr_fscope = 0;
+                            }
+                            0 => st.sr_ftime = v,
+                            1 => st.sr_fsize = v,
+                            _ => st.sr_fscope = v,
+                        }
+                        st.sr_fpin = true;
                         sr_apply(st);
                         search_present(st);
                     }
-                    // 点在缝里/边缘：什么也不做，面板保持
+                    return LRESULT(0);
+                }
+                st.sr_fopen = false;
+                st.sr_fpin = false;
+                st.sr_fhover = None;
+            }
+            // 类型面板：多选（点条目不收起，点外面才收起）
+            if st.sr_type_open {
+                let (panel, items) = sr_type_panel_rects(st.c_lo_dc, st);
+                let zone = sr_type_zone(st.c_lo_dc, st);
+                let tchip = sr_type_chip_rect(st.c_lo_dc, st);
+                let chips = sr_chips_rect();
+                let in_chips_row = y >= chips.top && y <= chips.bottom;
+                let on_tchip = in_chips_row && in_rect(tchip, x, y);
+                if on_tchip {
+                    st.sr_type_open = false;
+                    st.sr_tpin = false;
+                    st.sr_type_hover = None;
+                    search_present(st);
+                    return LRESULT(0);
+                }
+                if in_rect(zone, x, y) || in_rect(panel, x, y) {
+                    if let Some((_, i)) = items.into_iter().find(|(r, _)| in_rect(*r, x, y)) {
+                        if i == 0 {
+                            st.sr_types.clear();
+                        } else if let Some(p) = st.sr_types.iter().position(|v| *v == i) {
+                            st.sr_types.remove(p);
+                        } else {
+                            st.sr_types.push(i);
+                            st.sr_types.sort_unstable();
+                        }
+                        st.sr_tpin = true;
+                        sr_apply(st);
+                        search_present(st);
+                    }
                     return LRESULT(0);
                 }
                 st.sr_type_open = false;
+                st.sr_tpin = false;
                 st.sr_type_hover = None;
             }
             // 输入框：点击定位光标 + 开始拖选
             let ir = sr_input_rect();
             if in_rect(ir, x, y) {
+                st.sr_multi.clear();
+                st.sr_ms_anchor = None;
                 let ci = sr_caret_at_x(st, x);
                 st.sr_caret = ci;
                 st.sr_anchor = ci;
@@ -33898,19 +35828,37 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 search_present(st);
                 return LRESULT(0);
             }
-            // 胶囊：排序 + 类型
+            // 胶囊：排序 + 类型 + 筛选
             if y >= sr_chips_rect().top && y <= sr_chips_rect().bottom {
                 let dc = HDC(st.c_lo_dc.0);
+                let fr = sr_filter_chip_rect(dc, st);
+                if in_rect(fr, x, y) {
+                    // 已经开着（多半是悬停开的）→ 第一下只是「钉住」，再点才关
+                    if st.sr_fopen && !st.sr_fpin {
+                        st.sr_fpin = true;
+                    } else {
+                        st.sr_fopen = !st.sr_fopen;
+                        st.sr_fpin = st.sr_fopen;
+                    }
+                    st.sr_fhover = None;
+                    st.sr_type_open = false;
+                    st.sr_type_hover = None;
+                    st.sr_tpin = false;
+                    search_present(st);
+                    return LRESULT(0);
+                }
                 let tr = sr_type_chip_rect(dc, st);
                 if in_rect(tr, x, y) {
-                    if st.sr_type != 0 && !st.sr_type_open {
-                        // 已筛选时再点 = 清掉
-                        st.sr_type = 0;
-                        sr_apply(st);
+                    if st.sr_type_open && !st.sr_tpin {
+                        st.sr_tpin = true;
                     } else {
                         st.sr_type_open = !st.sr_type_open;
-                        st.sr_type_hover = None;
+                        st.sr_tpin = st.sr_type_open;
                     }
+                    st.sr_type_hover = None;
+                    st.sr_fopen = false;
+                    st.sr_fhover = None;
+                    st.sr_fpin = false;
                     search_present(st);
                     return LRESULT(0);
                 }
@@ -33919,17 +35867,37 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     .find(|(r, _)| x >= r.left && x <= r.right)
                     .map(|(_, i)| i);
                 if let Some(i) = hit {
-                    if st.sr_sort != i {
+                    if st.sr_sort == i {
+                        st.sr_sort_dir = !st.sr_sort_dir;
+                    } else {
                         st.sr_sort = i;
-                        sr_rows_fill(st);
-                        search_present(st);
+                        st.sr_sort_dir = i == 1; // 时间默认新→旧，其余默认升序
                     }
+                    st.sr_fopen = false;
+                    st.sr_fpin = false;
+                    st.sr_fhover = None;
+                    st.sr_type_open = false;
+                    st.sr_tpin = false;
+                    st.sr_type_hover = None;
+                    st.sr_multi.clear();
+                    st.sr_ms_anchor = None;
+                    sr_rows_fill(st);
+                    search_present(st);
                 }
                 return LRESULT(0);
             }
             if let Some(i) = sr_row_at(st, x, y) {
                 let kind = st.sr_rows[i].kind;
                 let path = st.sr_rows[i].path.clone();
+                // 行右侧「打开所在目录」按钮（hover 才出现，按下时按位置判定）
+                if kind != 1 {
+                    if let Some(rr) = sr_row_rect_at(st, i) {
+                        if in_rect(sr_folder_btn_rect(rr), x, y) {
+                            let _ = sr_open_hit(&path, true);
+                            return LRESULT(0);
+                        }
+                    }
+                }
                 if kind == 1 {
                     // 目录头：选中态下再点一次 = 打开目录；否则展开/收起
                     if st.sr_sel == i {
@@ -33941,11 +35909,39 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     sr_dir_toggle(st, i);
                     search_present(st);
                 } else {
-                    // 单击：默认只预览、绝不当场打开（用户 2026-11-26）；设置页可关掉自动预览
-                    st.sr_sel = i;
-                    if st.sr_click_preview {
-                        preview_open(st, &path);
+                    use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
+                    let ctrl = GetKeyState(0x11) < 0;
+                    let shift = GetKeyState(0x10) < 0;
+                    if ctrl {
+                        // Ctrl+点击 = 加/减选
+                        if let Some(p) = st.sr_multi.iter().position(|v| *v == i) {
+                            st.sr_multi.remove(p);
+                        } else {
+                            st.sr_multi.push(i);
+                            st.sr_multi.sort_unstable();
+                        }
+                        st.sr_ms_anchor = Some(i);
+                        st.sr_sel = i;
+                        search_present(st);
+                        return LRESULT(0);
                     }
+                    if shift {
+                        if let Some(a) = st.sr_ms_anchor {
+                            let (lo, hi) = if a <= i { (a, i) } else { (i, a) };
+                            st.sr_multi.clear();
+                            for k in lo..=hi {
+                                st.sr_multi.push(k);
+                            }
+                            st.sr_sel = i;
+                            search_present(st);
+                            return LRESULT(0);
+                        }
+                    }
+                    // 普通点击：清掉多选，按下只选中；松开才执行动作
+                    st.sr_multi.clear();
+                    st.sr_ms_anchor = Some(i);
+                    st.sr_sel = i;
+                    st.sr_press = Some((x, y, i));
                     st.sr_blink = true;
                     search_present(st);
                 }
@@ -33964,38 +35960,123 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 }
                 return LRESULT(0);
             }
-            let dc = HDC(st.c_lo_dc.0);
-            let tr = sr_type_chip_rect(dc, st);
-            let (panel, items) = sr_type_panel_rects(dc, st);
-            let zone = sr_type_zone(dc, st);
-            let over_chip = in_rect(tr, x, y);
-            let over_zone = in_rect(zone, x, y) || in_rect(panel, x, y);
-            if over_chip && !st.sr_type_open {
-                st.sr_type_open = true;
-                st.sr_type_hover = None;
-                search_present(st);
-            } else if !over_zone && st.sr_type_open {
-                st.sr_type_open = false;
-                st.sr_type_hover = None;
+            // 按住结果行拖动 = 拖出文件（DoDragDrop，标准 CF_HDROP，能丢到微信/桌面）
+            if let Some((px, py, i)) = st.sr_press {
+                use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
+                if GetKeyState(0x01) < 0 && ((x - px).abs() > 6 || (y - py).abs() > 6) {
+                    st.sr_press = None;
+                    if let Some(row) = st.sr_rows.get(i) {
+                        let p = row.path.clone();
+                        start_file_drag(&p);
+                    }
+                    return LRESULT(0);
+                }
+            }
+            // 行悬浮（决定右侧「打开目录」按钮露不露）+ 按钮自身高亮
+            let hov_row = sr_row_at(st, x, y);
+            let hov_btn = hov_row
+                .and_then(|i| sr_row_rect_at(st, i).map(|r| (i, r)))
+                .map(|(i, r)| st.sr_rows.get(i).map(|x| x.kind != 1).unwrap_or(false) && in_rect(sr_folder_btn_rect(r), x, y))
+                .unwrap_or(false);
+            if hov_row != st.sr_row_hover || hov_btn != st.sr_btn_hover {
+                st.sr_row_hover = hov_row;
+                st.sr_btn_hover = hov_btn;
                 search_present(st);
             }
-            let hv = items
+            let dc = HDC(st.c_lo_dc.0);
+            let tr = sr_type_chip_rect(dc, st);
+            let fr = sr_filter_chip_rect(dc, st);
+            let (tpanel, titems) = sr_type_panel_rects(dc, st);
+            let (fpanel, fitems) = sr_filter_panel_rects(dc, st);
+            let tzone = sr_type_zone(dc, st);
+            let fzone = sr_filter_zone(dc, st);
+            let over_tchip = in_rect(tr, x, y);
+            let over_fchip = in_rect(fr, x, y);
+            let over_tzone = in_rect(tzone, x, y) || in_rect(tpanel, x, y);
+            let over_fzone = in_rect(fzone, x, y) || in_rect(fpanel, x, y);
+            let mut repaint = false;
+            // 两个面板互斥：悬停哪颗胶囊就开哪个
+            // 展开即固定（2026-11-29）：筛选胶囊在面板最右缘，往下移稍偏右就出热区，
+            // 靠热区判断一定会「一移就消失」；改为只由点击/切胶囊/Esc 收起。
+            if over_fchip && !st.sr_fopen {
+                st.sr_fopen = true;
+                st.sr_fpin = true;
+                st.sr_fhover = None;
+                st.sr_type_open = false;
+                st.sr_type_hover = None;
+                st.sr_tpin = false;
+                repaint = true;
+            } else if over_tchip && !st.sr_type_open {
+                st.sr_type_open = true;
+                st.sr_tpin = true;
+                st.sr_type_hover = None;
+                st.sr_fopen = false;
+                st.sr_fhover = None;
+                st.sr_fpin = false;
+                repaint = true;
+            }
+            if st.sr_fopen && in_rect(fpanel, x, y) {
+                st.sr_fpin = true;
+            }
+            if st.sr_type_open && in_rect(tpanel, x, y) {
+                st.sr_tpin = true;
+            }
+            if st.sr_fopen && !st.sr_fpin && !over_fzone {
+                st.sr_fopen = false;
+                st.sr_fhover = None;
+                repaint = true;
+            }
+            if st.sr_type_open && !st.sr_tpin && !over_tzone {
+                st.sr_type_open = false;
+                st.sr_type_hover = None;
+                repaint = true;
+            }
+            let thv = titems
                 .into_iter()
                 .find(|(r, _)| in_rect(*r, x, y))
                 .map(|(_, i)| i as usize);
-            if hv != st.sr_type_hover {
-                st.sr_type_hover = hv;
-                if st.sr_type_open {
-                    search_present(st);
-                }
+            if thv != st.sr_type_hover {
+                st.sr_type_hover = thv;
+                repaint = true;
+            }
+            let fhv = fitems
+                .into_iter()
+                .find(|(r, _, _)| in_rect(*r, x, y))
+                .map(|(_, g, v)| if g == 9 { 999 } else { g as usize * 16 + v as usize });
+            if fhv != st.sr_fhover {
+                st.sr_fhover = fhv;
+                repaint = true;
+            }
+            if repaint {
+                search_present(st);
             }
             LRESULT(0)
         }
         WM_MOUSELEAVE_MSG => {
             let st = state_of(hwnd);
-            if st.sr_type_open || st.sr_type_hover.is_some() {
+            let mut rep = false;
+            // 固定住的面板不随鼠标离开而关（用户 2026-11-29：移到抽屉上就消失）
+            if st.sr_type_open && !st.sr_tpin {
                 st.sr_type_open = false;
                 st.sr_type_hover = None;
+                rep = true;
+            }
+            if st.sr_fopen && !st.sr_fpin {
+                st.sr_fopen = false;
+                st.sr_fhover = None;
+                rep = true;
+            }
+            if st.sr_type_hover.is_some() || st.sr_fhover.is_some() {
+                st.sr_type_hover = None;
+                st.sr_fhover = None;
+                rep = true;
+            }
+            if st.sr_row_hover.is_some() || st.sr_btn_hover {
+                st.sr_row_hover = None;
+                st.sr_btn_hover = false;
+                rep = true;
+            }
+            if rep {
                 search_present(st);
             }
             LRESULT(0)
@@ -34007,6 +36088,31 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
                 let _ = ReleaseCapture();
                 search_present(st);
+            }
+            if let Some((_px, _py, i)) = st.sr_press.take() {
+                if let Some(row) = st.sr_rows.get(i) {
+                    let kind = row.kind;
+                    let path = row.path.clone();
+                    // 用户 2026-11-27：目录单击**不要**直接跳转；只选中（双击/回车才打开）
+                    if kind != 1 && kind != 3 && st.sr_click_preview {
+                        preview_open(st, &path);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            // 右键 = Windows 自己的文件菜单（和资源管理器一致）
+            let st = state_of(hwnd);
+            let (x, y) = (lx(), ly());
+            if let Some(i) = sr_row_at(st, x, y) {
+                let path = st.sr_rows[i].path.clone();
+                st.sr_press = None;
+                st.sr_sel = i;
+                search_present(st);
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                shell_context_menu(hwnd, &path, pt.x, pt.y);
             }
             LRESULT(0)
         }
@@ -34046,6 +36152,7 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     return LRESULT(0);
                 }
             }
+            st.sr_press = None;
             if st.sr_rows.is_empty() {
                 return LRESULT(0);
             }
@@ -34097,6 +36204,19 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     st.sr_blink = true;
                 }
                 0x0D => {
+                    if !st.sr_multi.is_empty() {
+                        let paths: Vec<String> = st
+                            .sr_multi
+                            .iter()
+                            .take(20)
+                            .filter_map(|i| st.sr_rows.get(*i).map(|r| r.path.clone()))
+                            .collect();
+                        for p in paths {
+                            let _ = sr_open_hit(&p, false);
+                        }
+                        close_search(st);
+                        return LRESULT(0);
+                    }
                     if let Some(row) = st.sr_rows.get(st.sr_sel) {
                         let p = row.path.clone();
                         let kind = row.kind;
@@ -34148,6 +36268,33 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     }
                     st.sr_blink = true;
                 }
+                0x43 => {
+                    // Ctrl+C：预览开着 → 复制预览（选区优先）；否则复制输入框文本
+                    use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
+                    if GetKeyState(0x11) < 0 {
+                        if !st.sr_multi.is_empty() {
+                            let paths: Vec<String> = st
+                                .sr_multi
+                                .iter()
+                                .filter_map(|i| st.sr_rows.get(*i).map(|r| r.path.clone()))
+                                .collect();
+                            if !paths.is_empty() {
+                                let _ = clip_copy_text(&paths.join("\r\n"));
+                            }
+                        } else if st.pv_shown {
+                            let _ = preview_copy(st);
+                        } else {
+                            let text: String = match sr_sel_range(st) {
+                                Some((a, b)) => st.sr_q.chars().skip(a).take(b - a).collect(),
+                                None => st.sr_q.clone(),
+                            };
+                            if !text.is_empty() {
+                                let _ = clip_copy_text(&text);
+                            }
+                        }
+                    }
+                    st.sr_blink = true;
+                }
                 0x41 => {
                     // Ctrl+A 全选
                     use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
@@ -34160,7 +36307,17 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     }
                 }
                 0x1B => {
-                    if st.pv_shown {
+                    if st.sr_fopen || st.sr_type_open {
+                        st.sr_fopen = false;
+                        st.sr_fpin = false;
+                        st.sr_fhover = None;
+                        st.sr_type_open = false;
+                        st.sr_tpin = false;
+                        st.sr_type_hover = None;
+                    } else if !st.sr_multi.is_empty() {
+                        st.sr_multi.clear();
+                        st.sr_ms_anchor = None;
+                    } else if st.pv_shown {
                         preview_close(st);
                     } else {
                         close_search(st);
@@ -34308,6 +36465,19 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             close_search(st);
             LRESULT(0)
         }
+        // 系统右键菜单弹出期间的子菜单/自绘消息 → 转给 IContextMenu2
+        0x0117 | 0x002B | 0x002C | 0x011F => {
+            let p = SHELL_CM2.load(Ordering::SeqCst);
+            if p != 0 {
+                use windows::Win32::UI::Shell::IContextMenu2;
+                let cm2 = std::mem::ManuallyDrop::new(
+                    <IContextMenu2 as windows::core::Interface>::from_raw(p as *mut core::ffi::c_void),
+                );
+                let _ = cm2.HandleMenuMsg(msg, WPARAM(w.0), LPARAM(l.0));
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, w, l)
+        }
         _ => DefWindowProcW(hwnd, msg, w, l),
     }
 }
@@ -34427,8 +36597,7 @@ fn pv_is_image(ext: &str) -> bool {
 fn pv_is_rich_doc(ext: &str) -> bool {
     matches!(
         ext,
-        "xls" | "xlsx" | "ppt" | "pptx" | "pdf" | "wps" | "rtf" | "odt"
-            | "zip" | "rar" | "7z" | "exe" | "dll" | "msi"
+        "xls" | "ppt" | "wps" | "rtf" | "odt" | "zip" | "rar" | "7z" | "exe" | "dll" | "msi"
     )
 }
 
@@ -34610,6 +36779,43 @@ fn md_looks_like(text: &str, ext: &str) -> bool {
 // 不引 Office 依赖：docx 就是 ZIP 里的 `word/document.xml`。这里只认 w:p / w:t /
 // w:pStyle / w:numPr / w:tbl，够把正文、标题、列表、表格还原成和 Markdown 一样的行。
 
+/// 列出 ZIP 里所有条目名（小写）
+fn zip_list_entries(data: &[u8]) -> Vec<String> {
+    if data.len() < 22 {
+        return Vec::new();
+    }
+    let mut eocd = None;
+    let mut i = data.len() - 22;
+    let lo = data.len().saturating_sub(65557);
+    loop {
+        if &data[i..i + 4] == b"PK\x05\x06" {
+            eocd = Some(i);
+            break;
+        }
+        if i == lo {
+            break;
+        }
+        i -= 1;
+    }
+    let Some(e) = eocd else { return Vec::new() };
+    let cnt = u16::from_le_bytes([data[e + 10], data[e + 11]]) as usize;
+    let mut p = u32::from_le_bytes([data[e + 16], data[e + 17], data[e + 18], data[e + 19]]) as usize;
+    let mut out = Vec::new();
+    for _ in 0..cnt {
+        if p + 46 > data.len() || &data[p..p + 4] != b"PK\x01\x02" {
+            break;
+        }
+        let nlen = u16::from_le_bytes([data[p + 28], data[p + 29]]) as usize;
+        let elen = u16::from_le_bytes([data[p + 30], data[p + 31]]) as usize;
+        let clen = u16::from_le_bytes([data[p + 32], data[p + 33]]) as usize;
+        if p + 46 + nlen <= data.len() {
+            out.push(String::from_utf8_lossy(&data[p + 46..p + 46 + nlen]).to_ascii_lowercase());
+        }
+        p += 46 + nlen + elen + clen;
+    }
+    out
+}
+
 fn zip_read_entry(data: &[u8], want: &str) -> Option<Vec<u8>> {
     if data.len() < 22 {
         return None;
@@ -34748,6 +36954,164 @@ fn docx_style_kind(style: &str, outline: Option<i32>) -> u8 {
         Some(1) => 2,
         Some(2) => 3,
         _ => 0,
+    }
+}
+
+/// 抓 `<pre:t ...>文本</pre:t>` 的文本片段（不解析嵌套；够 pptx/xlsx 用）
+fn xml_tag_texts(xml: &str, tag: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut i = 0usize;
+    while let Some(p) = xml[i..].find(&open) {
+        let p = i + p;
+        let Some(g) = xml[p..].find('>') else { break };
+        let gt = p + g + 1;
+        if xml[p..gt].ends_with("/>") {
+            i = gt;
+            continue;
+        }
+        let Some(c) = xml[gt..].find(&close) else { break };
+        let text = xml_unescape(&xml[gt..gt + c]);
+        if !text.trim().is_empty() {
+            out.push(text);
+        }
+        i = gt + c + close.len();
+    }
+    out
+}
+
+/// xlsx：sharedStrings + 各 sheet 的行 → 表格行（| a | b |）
+fn xlsx_lines(path: &str) -> Option<Vec<MLine>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > 96 * 1024 * 1024 {
+        return None;
+    }
+    let data = std::fs::read(path).ok()?;
+    let names = zip_list_entries(&data);
+    let shared: Vec<String> = match zip_read_entry(&data, "xl/sharedstrings.xml") {
+        Some(b) => xml_tag_texts(&String::from_utf8_lossy(&b), "t"),
+        None => Vec::new(),
+    };
+    let mut out: Vec<MLine> = Vec::new();
+    let mut sheets: Vec<String> = names
+        .iter()
+        .filter(|n| n.starts_with("xl/worksheets/sheet") && n.ends_with(".xml"))
+        .cloned()
+        .collect();
+    sheets.sort();
+    for (si, name) in sheets.iter().enumerate().take(3) {
+        let Some(b) = zip_read_entry(&data, name) else { continue };
+        let xml = String::from_utf8_lossy(&b);
+        if si > 0 {
+            out.push(MLine { kind: 8, text: String::new() });
+            out.push(MLine { kind: 2, text: format!("工作表 {}", si + 1) });
+        }
+        // 逐行：<row ...> ... </row>；单元格 <c ...>..<v>..</v> 或 <is><t>
+        let mut ri = 0usize;
+        while let Some(rp) = xml[ri..].find("<row") {
+            let rp = ri + rp;
+            let Some(g) = xml[rp..].find('>') else { break };
+            let start = rp + g + 1;
+            let Some(close) = xml[start..].find("</row>") else { break };
+            let row = &xml[start..start + close];
+            ri = start + close + 6;
+            let mut cells: Vec<String> = Vec::new();
+            let mut ci = 0usize;
+            while let Some(cp) = row[ci..].find("<c") {
+                let cp = ci + cp;
+                let Some(cg) = row[cp..].find('>') else { break };
+                let cend = cp + cg + 1;
+                let cell_tag = &row[cp..cend];
+                let is_shared = cell_tag.contains("t=\"s\"");
+                let is_inline = cell_tag.contains("inlineStr");
+                let Some(cclose) = row[cend..].find("</c>") else { break };
+                let cell = &row[cend..cend + cclose];
+                ci = cend + cclose + 4;
+                let v = if is_inline {
+                    xml_tag_texts(cell, "t").join(" ")
+                } else {
+                    match cell.find("<v>") {
+                        Some(vp) => {
+                            let vs = vp + 3;
+                            let ve = cell[vs..].find("</v>").map(|x| vs + x).unwrap_or(cell.len());
+                            let raw = &cell[vs..ve];
+                            if is_shared {
+                                raw.trim()
+                                    .parse::<usize>()
+                                    .ok()
+                                    .and_then(|k| shared.get(k).cloned())
+                                    .unwrap_or_default()
+                            } else {
+                                raw.trim().to_string()
+                            }
+                        }
+                        None => String::new(),
+                    }
+                };
+                cells.push(xml_unescape(v.trim()));
+                if cells.len() >= 12 {
+                    break;
+                }
+            }
+            if !cells.iter().all(|c| c.is_empty()) {
+                out.push(MLine { kind: 9, text: format!("| {} |", cells.join(" | ")) });
+            }
+            if out.len() >= 400 {
+                break;
+            }
+        }
+        if out.len() >= 400 {
+            break;
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// pptx：每页抽文字，页标题 + 正文
+fn pptx_lines(path: &str) -> Option<Vec<MLine>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > 96 * 1024 * 1024 {
+        return None;
+    }
+    let data = std::fs::read(path).ok()?;
+    let names = zip_list_entries(&data);
+    let mut slides: Vec<(u32, String)> = names
+        .iter()
+        .filter_map(|n| {
+            let rest = n.strip_prefix("ppt/slides/slide")?;
+            let num: u32 = rest.strip_suffix(".xml")?.parse().ok()?;
+            Some((num, n.clone()))
+        })
+        .collect();
+    slides.sort();
+    let mut out: Vec<MLine> = Vec::new();
+    for (idx, (num, name)) in slides.iter().enumerate() {
+        if idx >= 80 {
+            break;
+        }
+        let Some(b) = zip_read_entry(&data, name) else { continue };
+        let xml = String::from_utf8_lossy(&b);
+        let texts = xml_tag_texts(&xml, "a:t");
+        if texts.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(MLine { kind: 8, text: String::new() });
+        }
+        out.push(MLine { kind: 2, text: format!("第 {num} 页") });
+        for t in texts {
+            out.push(MLine { kind: 0, text: t.trim().to_string() });
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
     }
 }
 
@@ -35198,6 +37562,123 @@ fn word_doc_text(data: &[u8], cap: usize) -> Option<String> {
 }
 
 /// 老式 .doc / 其它 Office 格式：走系统 IFilter（装了 Office/WPS 才有），有就用，没有就退回信息态
+/// 在**子进程**里跑 pdf-extract：它遇到 "UniGB-UCS2-H" 这类编码会 panic，
+/// 而 release 是 panic=abort —— 在主子进程里跑等于整个 PiPie 被带走（2026-11-28 实测）。
+fn pdf_text_child(path: &str, out: &str) -> bool {
+    match pdf_extract::extract_text(path) {
+        Ok(t) => std::fs::write(out, t).is_ok(),
+        Err(_) => false,
+    }
+}
+
+/// PDF 正文：子进程抽文本（崩了只死子进程）→ 系统 IFilter 兜底
+fn pdf_text(path: &str, cap: usize) -> Option<String> {
+    let tmp = format!(
+        "{}/pipie_pdftext_{}_{}.txt",
+        std::env::var("TEMP").unwrap_or_else(|_| ".".into()),
+        std::process::id(),
+        PDF_TEXT_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let exe = std::env::current_exe().ok()?;
+    let ok = {
+        let mut c = std::process::Command::new(exe);
+        c.arg("--pdf-text").arg(path).arg(&tmp);
+        c.env("RL_INSTANCE", "pdfchild");
+        c.env("PIPIE_CONFIG_DIR", config_dir());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        match c.spawn() {
+            Ok(mut ch) => {
+                let t0 = std::time::Instant::now();
+                loop {
+                    match ch.try_wait() {
+                        Ok(Some(st)) => break st.success(),
+                        Ok(None) => {
+                            if t0.elapsed().as_secs() > 15 {
+                                let _ = ch.kill();
+                                break false;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                        Err(_) => break false,
+                    }
+                }
+            }
+            Err(_) => false,
+        }
+    };
+    let text = if ok {
+        std::fs::read_to_string(&tmp).ok()
+    } else {
+        None
+    };
+    let _ = std::fs::remove_file(&tmp);
+    if let Some(t) = text {
+        if !t.trim().is_empty() {
+            return Some(t.chars().take(cap / 4).collect());
+        }
+    }
+    unsafe { ifilter_text(path, cap) }
+}
+
+static PDF_TEXT_SEQ: AtomicU32 = AtomicU32::new(0);
+
+/// 用 Windows 自带 PDF API 把第一页渲染成 PNG 字节（扫描版 / 中文 CMap 的兜底）。
+/// ⚠️ 必须在 STA/MTA 线程里调（预览走 UI 线程，已 CoInitialize）。
+fn pdf_page_png(path: &str) -> Option<Vec<u8>> {
+    use windows::core::HSTRING;
+    use windows::Data::Pdf::PdfDocument;
+    use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
+    use windows::Storage::StorageFile;
+    let dbg = std::env::var_os("PIPIE_IDXLOG").is_some();
+    macro_rules! step {
+        ($e:expr, $name:expr) => {
+            match $e {
+                Ok(v) => v,
+                Err(e) => {
+                    if dbg {
+                        eprintln!("[pdfpage] {} failed: {e:?}", $name);
+                    }
+                    return None;
+                }
+            }
+        };
+    }
+    unsafe {
+        // ⚠️ WinRT 只认反斜杠绝对路径（正斜杠报错 0x800700A1）
+        let winpath = path.replace('/', "\\");
+        let file = step!(StorageFile::GetFileFromPathAsync(&HSTRING::from(winpath.as_str())), "GetFile");
+        let file = step!(file.get(), "GetFileAsync");
+        let doc = step!(PdfDocument::LoadFromFileAsync(&file), "Load");
+        let doc = step!(doc.get(), "LoadAsync");
+        if dbg {
+            eprintln!("[pdfpage] pages={}", doc.PageCount().unwrap_or(0));
+        }
+        let page = step!(doc.GetPage(0), "GetPage");
+        let stream = step!(InMemoryRandomAccessStream::new(), "Stream");
+        let op = step!(page.RenderToStreamAsync(&stream), "Render");
+        step!(op.get(), "RenderAsync");
+        step!(stream.Seek(0), "Seek");
+        let size = step!(stream.Size(), "Size") as usize;
+        if dbg {
+            eprintln!("[pdfpage] bytes={size}");
+        }
+        if size == 0 || size > 64 * 1024 * 1024 {
+            return None;
+        }
+        let input = step!(stream.GetInputStreamAt(0), "InputStream");
+        let reader = step!(DataReader::CreateDataReader(&input), "Reader");
+        let ld = step!(reader.LoadAsync(size as u32), "LoadAsyncData");
+        step!(ld.get(), "LoadData");
+        let mut buf = vec![0u8; size];
+        step!(reader.ReadBytes(&mut buf), "ReadBytes");
+        Some(buf)
+    }
+}
+
 unsafe fn ifilter_text(path: &str, cap: usize) -> Option<String> {
     use windows::Win32::Storage::IndexServer::{LoadIFilter, IFilter, CHUNK_TEXT, STAT_CHUNK};
     use windows::core::Interface;
@@ -35256,6 +37737,11 @@ unsafe fn preview_load(st: &mut State, path: &str) {
     st.pv_more = false;
     st.pv_total_h = 0;
     st.pv_overflow = false;
+    st.pv_vis.clear();
+    st.pv_sel_a = None;
+    st.pv_sel_b = None;
+    st.pv_drag_sel = false;
+    st.pv_press = None;
     st.pv_kind = 0; // 0=文本/Markdown 1=图片 2=不支持
     let ext = pv_ext_of(path);
     if pv_is_image(&ext) {
@@ -35267,6 +37753,47 @@ unsafe fn preview_load(st: &mut State, path: &str) {
                     st.pv_kind = 1;
                     return;
                 }
+            }
+        }
+        st.pv_kind = 2;
+        return;
+    }
+    if matches!(ext.as_str(), "xlsx" | "xlsm" | "xltx") {
+        if let Some(lines) = xlsx_lines(path) {
+            st.pv_lines = lines;
+            st.pv_md = true;
+            st.pv_kind = 0;
+            return;
+        }
+        st.pv_kind = 2;
+        return;
+    }
+    if matches!(ext.as_str(), "pptx" | "pptm" | "potx") {
+        if let Some(lines) = pptx_lines(path) {
+            st.pv_lines = lines;
+            st.pv_md = true;
+            st.pv_kind = 0;
+            return;
+        }
+        st.pv_kind = 2;
+        return;
+    }
+    if ext == "pdf" {
+        if let Some(t) = pdf_text(path, 131072) {
+            st.pv_lines = t
+                .lines()
+                .map(|l| MLine { kind: 0, text: l.trim_end().to_string() })
+                .take(3000)
+                .collect();
+            st.pv_kind = 0;
+            return;
+        }
+        // 中文 CMap / 扫描版：文本抽不出来 → 让系统把**第一页**渲染成图
+        if let Some(png) = pdf_page_png(path) {
+            if let Some(img) = decode_preview_image(&png) {
+                st.pv_img = Some(img);
+                st.pv_kind = 1;
+                return;
             }
         }
         st.pv_kind = 2;
@@ -35356,89 +37883,12 @@ unsafe fn preview_load(st: &mut State, path: &str) {
     }
 }
 
-/// 代码块：整段一起算高度、铺浅底、再画字；返回下一行的 y
-unsafe fn pv_draw_code(dc: HDC, font: isize, body: RECT, pal: &Pal, text: &str, y0: i32) -> i32 {
-    if text.trim().is_empty() {
-        return y0;
-    }
-    let r = RECT { left: body.left, top: y0, right: body.right, bottom: body.bottom };
-    let mut t: Vec<u16> = text.trim_end().encode_utf16().collect();
-    if t.is_empty() {
-        return y0;
-    }
-    let mut calc = r;
-    let _ = SelectObject(dc, HGDIOBJ(font as *mut c_void));
-    let _ = SetBkMode(dc, TRANSPARENT);
-    let _ = SetTextColor(dc, rgb(pal.ink));
-    let _ = DrawTextW(dc, &mut t, &mut calc, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
-    let bh = (calc.bottom - calc.top).max(1);
-    let bg = CreateSolidBrush(rgb(mixc(pal.paper, pal.ink, 0.05)));
-    let _ = FillRect(dc, &RECT { left: r.left - 6, top: y0 - 4, right: r.right + 6, bottom: y0 + bh + 6 }, bg);
-    let _ = DeleteObject(HGDIOBJ(bg.0));
-    let mut rr = RECT { left: r.left, top: y0, right: r.right, bottom: y0 + bh + 4 };
-    let _ = DrawTextW(dc, &mut t, &mut rr, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
-    y0 + bh + 12
+/// 结果行右侧的「打开所在目录」小按钮（只在 hover 那行浮出）
+fn sr_folder_btn_rect(row_r: RECT) -> RECT {
+    let cy = (row_r.top + row_r.bottom) / 2;
+    RECT { left: row_r.right - 76, top: cy - 10, right: row_r.right - 10, bottom: cy + 10 }
 }
 
-/// 表格：按列测宽、逐格裁省略；表头下一条细线（v1 不做隔行底色）
-unsafe fn pv_draw_table(dc: HDC, font: isize, body: RECT, pal: &Pal, rows: &[String], y0: i32, cs: f32) -> i32 {
-    if rows.is_empty() {
-        return y0;
-    }
-    let cells: Vec<Vec<String>> = rows
-        .iter()
-        .map(|r| r.trim_matches('|').split('|').map(|c| md_strip_inline(c.trim())).collect())
-        .collect();
-    let ncol = cells.iter().map(|c| c.len()).max().unwrap_or(0).max(1);
-    let padc = (14.0 * cs) as i32;
-    let mut widths = vec![padc; ncol];
-    for r in &cells {
-        for (i, c) in r.iter().enumerate() {
-            if !c.is_empty() {
-                widths[i] = widths[i].max(pv_text_w(dc, font, c) + padc);
-            }
-        }
-    }
-    let avail = (body.right - body.left).max(40);
-    // 单列最多占一半，避免第一列长文本把整张表挤到右边
-    let cap = (avail as f32 * 0.46) as i32;
-    for w in widths.iter_mut() {
-        if *w > cap {
-            *w = cap;
-        }
-    }
-    let total: i32 = widths.iter().sum();
-    let row_h = (21.0 * cs) as i32;
-    let line_br = CreateSolidBrush(rgb(mixc(pal.edge, pal.paper, 0.45)));
-    let _ = SelectObject(dc, HGDIOBJ(font as *mut c_void));
-    let _ = SetBkMode(dc, TRANSPARENT);
-    let _ = SetTextColor(dc, rgb(pal.ink));
-    let mut y = y0;
-    for (ri, r) in cells.iter().enumerate() {
-        if y + row_h > body.bottom {
-            break;
-        }
-        let mut x = body.left;
-        for (i, c) in r.iter().enumerate() {
-            let w = if total > avail { (widths[i] * avail / total).max(10) } else { widths[i] };
-            if c.is_empty() {
-                x += w;
-                continue;
-            }
-            let mut t: Vec<u16> = c.encode_utf16().collect();
-            let mut rr = RECT { left: x + 2, top: y, right: (x + w - 2).min(body.right), bottom: y + row_h };
-            let _ = DrawTextW(dc, &mut t, &mut rr, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
-            x += w;
-        }
-        if ri == 0 {
-            let ly = y + row_h;
-            let _ = FillRect(dc, &RECT { left: body.left, top: ly, right: body.right, bottom: ly + (1.0 * cs).max(1.0) as i32 }, line_br);
-        }
-        y += row_h;
-    }
-    let _ = DeleteObject(HGDIOBJ(line_br.0));
-    y + (5.0 * cs) as i32
-}
 
 /// 单行文字宽度（预览卡是 1× 物理画布，不能用卡片 hi 画布的 s_text_w）
 unsafe fn pv_text_w(dc: HDC, font: isize, text: &str) -> i32 {
@@ -35468,6 +37918,248 @@ fn pv_close_rect(st: &State) -> RECT {
         right: st.pv_w - sm - pad,
         bottom: top + size,
     }
+}
+
+/// 「复制」按钮矩形（在 × 左边，固定宽）
+fn pv_copy_rect(st: &State) -> RECT {
+    let cs = card_scale();
+    let cr = pv_close_rect(st);
+    let w = (34.0 * cs).round() as i32;
+    RECT { left: cr.left - 6 * (cs as i32) - w, top: cr.top, right: cr.left - 6 * (cs as i32), bottom: cr.bottom }
+}
+
+/// 预览正文区（和 pv_render 里的 body 同一套算法）
+fn pv_body_rect(st: &State) -> RECT {
+    let cs = card_scale();
+    let sm = (PV_SM as f32 * cs).round() as i32;
+    let pad = (PV_PAD as f32 * cs) as i32;
+    let title_top = sm + (9.0 * cs) as i32;
+    let title_h = (28.0 * cs) as i32;
+    RECT {
+        left: sm + pad,
+        top: title_top + title_h + (13.0 * cs) as i32,
+        right: st.pv_w - sm - pad,
+        bottom: st.pv_h - sm - (14.0 * cs) as i32,
+    }
+}
+
+#[derive(Clone)]
+struct VisLine {
+    li: usize,
+    c0: usize,
+    c1: usize,
+    top: i32,
+    h: i32,
+    /// 绝对 x（每字符边界，长度 = c1-c0+1）
+    xs: Vec<i32>,
+}
+
+unsafe fn pv_line_h(dc: HDC, font: isize) -> i32 {
+    let op = SelectObject(dc, HGDIOBJ(font as *mut c_void));
+    let t: Vec<u16> = "Mg国".encode_utf16().collect();
+    let mut sz = SIZE::default();
+    let _ = GetTextExtentPoint32W(dc, &t, &mut sz);
+    let _ = SelectObject(dc, op);
+    sz.cy.max(10)
+}
+
+/// 把一行字按宽度折成若干可视段：返回 (起, 止, 每字符边界绝对 x)
+unsafe fn pv_layout_line(
+    dc: HDC,
+    font: isize,
+    chars: &[char],
+    x0: i32,
+    max_w: i32,
+) -> Vec<(usize, usize, Vec<i32>)> {
+    let n = chars.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut cw: Vec<i32> = Vec::with_capacity(n);
+    let op = SelectObject(dc, HGDIOBJ(font as *mut c_void));
+    for ch in chars {
+        let mut b = [0u8; 4];
+        let w = pv_text_w(dc, font, ch.encode_utf8(&mut b));
+        cw.push(w);
+    }
+    let _ = SelectObject(dc, op);
+    let mut pref = vec![0i32; n + 1];
+    for i in 0..n {
+        pref[i + 1] = pref[i] + cw[i];
+    }
+    let mut out = Vec::new();
+    let mut a = 0usize;
+    while a < n {
+        let mut b = a;
+        let mut last_space: Option<usize> = None;
+        while b < n {
+            if pref[b + 1] - pref[a] > max_w && b > a {
+                break;
+            }
+            if chars[b].is_whitespace() {
+                last_space = Some(b);
+            }
+            b += 1;
+        }
+        // 断点：西文单词中间要退到空格；中文随便断（否则整行会短一截）
+        let (mut end, mut nxt) = (b, b);
+        if end < n {
+            let latin = chars.get(end).map(|c| c.is_ascii_alphanumeric()).unwrap_or(false);
+            if latin {
+                if let Some(sp) = last_space {
+                    if sp > a {
+                        end = sp;
+                        nxt = sp + 1;
+                    }
+                }
+            }
+        }
+        if end == a {
+            end = (a + 1).min(n);
+            nxt = end;
+        }
+        let mut xs = Vec::with_capacity(end - a + 1);
+        for i in a..=end {
+            xs.push(x0 + pref[i] - pref[a]);
+        }
+        out.push((a, end, xs));
+        a = nxt;
+        while a < n && chars[a] == ' ' {
+            a += 1;
+        }
+    }
+    out
+}
+
+fn pv_sel_range_chars(st: &State) -> Option<((usize, usize), (usize, usize))> {
+    let (a, b) = match (st.pv_sel_a, st.pv_sel_b) {
+        (Some(a), Some(b)) => (a, b),
+        _ => return None,
+    };
+    if a == b {
+        return None;
+    }
+    Some(if a <= b { (a, b) } else { (b, a) })
+}
+
+/// 坐标 → 选区位置（行号 + 行内字符偏移）；落在空白/表格上时就近取
+fn pv_hit_sel(st: &State, x: i32, y: i32) -> Option<(usize, usize)> {
+    if st.pv_vis.is_empty() {
+        return None;
+    }
+    let v = match st.pv_vis.iter().find(|v| y >= v.top && y < v.top + v.h) {
+        Some(v) => v,
+        None => {
+            if y < st.pv_vis[0].top {
+                &st.pv_vis[0]
+            } else {
+                st.pv_vis.last().unwrap()
+            }
+        }
+    };
+    let mut best = 0usize;
+    let mut bd = i32::MAX;
+    for (i, xx) in v.xs.iter().enumerate() {
+        let d = (x - *xx).abs();
+        if d < bd {
+            bd = d;
+            best = i;
+        }
+    }
+    Some((v.li, v.c0 + best))
+}
+
+fn pv_sel_count(st: &State) -> usize {
+    match pv_sel_range_chars(st) {
+        Some(((l1, _), (l2, _))) => l2 - l1 + 1,
+        None => 0,
+    }
+}
+
+/// 选区/全部文本（字符级；表格行按原样带竖线）
+fn pv_copy_string(st: &State) -> Option<String> {
+    if st.pv_kind != 0 {
+        return if st.pv_path.is_empty() {
+            None
+        } else {
+            Some(st.pv_path.clone())
+        };
+    }
+    if st.pv_lines.is_empty() {
+        return None;
+    }
+    let (l1, o1, l2, o2) = match pv_sel_range_chars(st) {
+        Some(((a, b), (c, d))) => (a, b, c, d),
+        None => (0, 0, st.pv_lines.len() - 1, usize::MAX),
+    };
+    let mut out = String::new();
+    for li in l1..=l2.min(st.pv_lines.len() - 1) {
+        let src_text: &str = st
+            .pv_override
+            .get(li)
+            .and_then(|o| o.as_deref())
+            .unwrap_or(st.pv_lines[li].text.as_str());
+        let chars: Vec<char> = src_text.chars().collect();
+        let s0 = if li == l1 { o1.min(chars.len()) } else { 0 };
+        let e0 = if li == l2 { o2.min(chars.len()) } else { chars.len() };
+        if li > l1 {
+            out.push('\n');
+        }
+        if e0 > s0 {
+            out.extend(chars[s0..e0].iter());
+        }
+    }
+    if out.trim().is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+unsafe fn clip_copy_text(text: &str) -> bool {
+    let mut u: Vec<u16> = text.encode_utf16().collect();
+    u.push(0);
+    let mut b = Vec::with_capacity(u.len() * 2);
+    for x in u {
+        b.extend_from_slice(&x.to_le_bytes());
+    }
+    let ok = clip_put(13, &b); // CF_UNICODETEXT
+    if ok {
+        // 标记成"自己的写回"：别让这次复制再进剪贴板历史
+        CLIP_SELF_SEQ.store(GetClipboardSequenceNumber(), Ordering::SeqCst);
+    }
+    ok
+}
+
+unsafe fn preview_copy(st: &mut State) -> bool {
+    // 图片：复制原图（CF_DIB，能贴进微信/画图）
+    if st.pv_kind == 1 {
+        if let Some((w, h, px)) = st.pv_img.as_ref() {
+            let (w, h) = (*w as usize, *h as usize);
+            let hdr = 40usize;
+            let mut out = vec![0u8; hdr + w * h * 4];
+            out[0..4].copy_from_slice(&40u32.to_le_bytes());
+            out[4..8].copy_from_slice(&(w as i32).to_le_bytes());
+            out[8..12].copy_from_slice(&(h as i32).to_le_bytes());
+            out[12..14].copy_from_slice(&1u16.to_le_bytes());
+            out[14..16].copy_from_slice(&32u16.to_le_bytes());
+            out[16..20].copy_from_slice(&0u32.to_le_bytes());
+            out[20..24].copy_from_slice(&((w * h * 4) as u32).to_le_bytes());
+            // CF_DIB 是自下而上
+            for y in 0..h {
+                let src = &px[(y * w) * 4..(y * w + w) * 4];
+                let dst = hdr + ((h - 1 - y) * w) * 4;
+                out[dst..dst + w * 4].copy_from_slice(src);
+            }
+            let ok = clip_put(8, &out);
+            if ok {
+                CLIP_SELF_SEQ.store(GetClipboardSequenceNumber(), Ordering::SeqCst);
+            }
+            return ok;
+        }
+    }
+    let Some(t) = pv_copy_string(st) else { return false };
+    clip_copy_text(&t)
 }
 
 /// 画一张预览卡：圆角纸 + 文件名 + 正文（Markdown / 图片 / 一句提示）
@@ -35586,6 +38278,25 @@ unsafe fn pv_render(st: &mut State) {
             let _ = SelectObject(dc, op);
             let _ = DeleteObject(HGDIOBJ(pen.0));
         }
+        // 复制按钮（悬停浅底）
+        {
+            let rr = pv_copy_rect(st);
+            if st.pv_copy_hover {
+                let bg = CreateSolidBrush(rgb(mixc(pal.paper, pal.ink, 0.07)));
+                let op = SelectObject(dc, GetStockObject(NULL_PEN));
+                let ob = SelectObject(dc, HGDIOBJ(bg.0));
+                let _ = RoundRect(dc, rr.left, rr.top, rr.right, rr.bottom, 8, 8);
+                let _ = SelectObject(dc, op);
+                let _ = SelectObject(dc, ob);
+                let _ = DeleteObject(HGDIOBJ(bg.0));
+            }
+            let _ = SelectObject(dc, HGDIOBJ(f.small as *mut c_void));
+            let _ = SetBkMode(dc, TRANSPARENT);
+            let _ = SetTextColor(dc, rgb(if st.pv_copy_hover { mixc(pal.edge, pal.ink, 0.62) } else { mixc(pal.edge, pal.ink, 0.30) }));
+            let mut t: Vec<u16> = "复制".encode_utf16().collect();
+            let mut tr = rr;
+            let _ = DrawTextW(dc, &mut t, &mut tr, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+        }
         let y = title_top + title_h + (3.0 * cs) as i32;
         let sep = CreateSolidBrush(rgb(mixc(pal.edge, pal.paper, 0.22)));
         let _ = FillRect(dc, &RECT { left: ox + pad, top: y, right: w - ox - pad, bottom: y + (1.0 * cs).max(1.0) as i32 }, sep);
@@ -35597,6 +38308,7 @@ unsafe fn pv_render(st: &mut State) {
         right: w - ox - pad,
         bottom: h - oy - (14.0 * cs) as i32,
     };
+    let mut sel_rects: Vec<RECT> = Vec::new();
     match st.pv_kind {
         1 => {
             if let Some((iw, ih, px)) = st.pv_img.as_ref() {
@@ -35624,120 +38336,258 @@ unsafe fn pv_render(st: &mut State) {
         }
         0 => {
             // 正文按 pv_scroll 上移，并在卡片正文区内裁剪（滚动时不许画到标题/纸边外）
+            // ⚠️ 折行、绘制都由我们自己做（不再用 DT_WORDBREAK）：只有这样才知道
+            //    每个字画在哪，预览才能像编辑器一样逐字选中/复制（用户 2026-11-27）。
             let mut y = body.top - st.pv_scroll;
             let mut more = false;
+            let mut done = 0usize;
+            let mut vis: Vec<VisLine> = Vec::new();
+            let mut override_txt: Vec<Option<String>> = vec![None; st.pv_lines.len()];
             let saved = SaveDC(dc);
             let _ = IntersectClipRect(dc, body.left - 8, body.top - 2, body.right + 8, body.bottom + 2);
-            let mut code = String::new();
-            let mut table: Vec<String> = Vec::new();
-            let mut done = 0usize;
-            for ln in st.pv_lines.iter() {
+            let body_font = if st.pv_mono { f.mono } else { f.body };
+            let mut li = 0usize;
+            let nlines = st.pv_lines.len();
+            while li < nlines {
                 done += 1;
                 if y > body.bottom - 6 {
                     more = true;
                     break;
                 }
-                if ln.kind == 6 {
-                    if !code.is_empty() {
-                        code.push('\n');
+                let kind = st.pv_lines[li].kind;
+                // ── 代码块：整段折行、铺浅底、逐段画 ──
+                if kind == 6 {
+                    let mut j2 = li;
+                    let mut laid: Vec<(usize, Vec<i32>, String)> = Vec::new(); // li, xs, 段文本
+                    let mut idx_of: Vec<(usize, char)> = Vec::new();
+                    let lh = pv_line_h(dc, f.mono);
+                    let max_w = body.right - body.left - 6;
+                    while j2 < nlines && st.pv_lines[j2].kind == 6 {
+                        let chars: Vec<char> = st.pv_lines[j2].text.chars().collect();
+                        for (a, b, xs) in pv_layout_line(dc, f.mono, &chars, body.left + 2, max_w) {
+                            laid.push((j2, xs, chars[a..b].iter().collect()));
+                        }
+                        idx_of.push((j2, '#'));
+                        done += 1;
+                        j2 += 1;
                     }
-                    code.push_str(&ln.text);
+                    let total = laid.len() as i32 * lh;
+                    let bg = CreateSolidBrush(rgb(mixc(pal.paper, pal.ink, 0.05)));
+                    let _ = FillRect(dc, &RECT { left: body.left - 6, top: y - 4, right: body.right + 6, bottom: y + total + 6 }, bg);
+                    let _ = DeleteObject(HGDIOBJ(bg.0));
+                    let _ = SelectObject(dc, HGDIOBJ(f.mono as *mut c_void));
+                    let _ = SetBkMode(dc, TRANSPARENT);
+                    let _ = SetTextColor(dc, rgb(pal.ink));
+                    let mut yy = y;
+                    for (l2, xs, text) in laid {
+                        let c0 = 0usize;
+                        let c1 = st.pv_lines[l2].text.chars().count();
+                        if !text.is_empty() {
+                            let mut t: Vec<u16> = text.encode_utf16().collect();
+                            let mut r = RECT { left: body.left + 2, top: yy, right: body.right, bottom: yy + lh };
+                            let _ = DrawTextW(dc, &mut t, &mut r, DT_SINGLELINE | DT_TOP | DT_NOPREFIX);
+                        }
+                        vis.push(VisLine { li: l2, c0, c1, top: yy, h: lh, xs });
+                        yy += lh;
+                    }
+                    y = yy + (12.0 * cs) as i32;
+                    li = j2;
                     continue;
                 }
-                if !code.is_empty() {
-                    y = pv_draw_code(dc, f.mono, body, &pal, &code, y);
-                    code.clear();
-                    if y > body.bottom - 6 {
-                        more = true;
-                        break;
+                // ── 表格：单元格可逐字选择（复制时用 	 分隔）──
+                if kind == 9 {
+                    let mut rows: Vec<(usize, String)> = Vec::new();
+                    let mut j2 = li;
+                    while j2 < nlines && st.pv_lines[j2].kind == 9 {
+                        rows.push((j2, st.pv_lines[j2].text.clone()));
+                        done += 1;
+                        j2 += 1;
                     }
-                }
-                if ln.kind == 9 {
-                    table.push(ln.text.clone());
+                    let cells: Vec<Vec<String>> = rows
+                        .iter()
+                        .map(|(_, t)| {
+                            t.trim_matches('|')
+                                .split('|')
+                                .map(|c| md_strip_inline(c.trim()))
+                                .collect()
+                        })
+                        .collect();
+                    let ncol = cells.iter().map(|c| c.len()).max().unwrap_or(0).max(1);
+                    let padc = (14.0 * cs) as i32;
+                    let mut widths = vec![padc; ncol];
+                    for r in &cells {
+                        for (i, c) in r.iter().enumerate() {
+                            if !c.is_empty() {
+                                widths[i] = widths[i].max(pv_text_w(dc, f.mono, c) + padc);
+                            }
+                        }
+                    }
+                    let avail = (body.right - body.left).max(40);
+                    let cap = (avail as f32 * 0.46) as i32;
+                    for w in widths.iter_mut() {
+                        if *w > cap {
+                            *w = cap;
+                        }
+                    }
+                    let total: i32 = widths.iter().sum();
+                    let rh = ((21.0 * cs).round() as i32).max(14);
+                    let lh = pv_line_h(dc, f.mono).max(rh);
+                    let line_br = CreateSolidBrush(rgb(mixc(pal.edge, pal.paper, 0.45)));
+                    let _ = SelectObject(dc, HGDIOBJ(f.mono as *mut c_void));
+                    let _ = SetBkMode(dc, TRANSPARENT);
+                    let _ = SetTextColor(dc, rgb(pal.ink));
+                    for (ri, (rl, _)) in rows.iter().enumerate() {
+                        if y + rh > body.bottom - 6 {
+                            break;
+                        }
+                        let mut x = body.left;
+                        let mut join = String::new();
+                        for (i, cell) in cells[ri].iter().enumerate() {
+                            let w = if total > avail {
+                                (widths[i] * avail / total).max(10)
+                            } else {
+                                widths[i]
+                            };
+                            if !join.is_empty() {
+                                join.push('\t');
+                            }
+                            let base = join.chars().count();
+                            join.push_str(cell);
+                            if !cell.is_empty() {
+                                let chars: Vec<char> = cell.chars().collect();
+                                let mut cw: Vec<i32> = Vec::with_capacity(chars.len());
+                                for ch in &chars {
+                                    let mut b = [0u8; 4];
+                                    cw.push(pv_text_w(dc, f.mono, ch.encode_utf8(&mut b)));
+                                }
+                                let maxw = (w - 4).max(6);
+                                let mut fit = 0usize;
+                                let mut acc = 0i32;
+                                while fit < chars.len() && acc + cw[fit] <= maxw {
+                                    acc += cw[fit];
+                                    fit += 1;
+                                }
+                                let shown: String = if fit < chars.len() {
+                                    let mut s: String = chars[..fit].iter().collect();
+                                    s.push('…');
+                                    s
+                                } else {
+                                    cell.clone()
+                                };
+                                let mut t: Vec<u16> = shown.encode_utf16().collect();
+                                let mut rr = RECT { left: x + 2, top: y, right: x + w - 2, bottom: y + lh };
+                                let _ = DrawTextW(dc, &mut t, &mut rr, DT_SINGLELINE | DT_TOP | DT_NOPREFIX);
+                                let mut xs = Vec::with_capacity(chars.len() + 1);
+                                let mut ax = x + 2;
+                                xs.push(ax);
+                                for c in cw.iter() {
+                                    ax += *c;
+                                    xs.push(ax);
+                                }
+                                vis.push(VisLine { li: *rl, c0: base, c1: base + chars.len(), top: y, h: lh, xs });
+                            }
+                            x += w;
+                        }
+                        override_txt[*rl] = Some(join);
+                        if ri == 0 {
+                            let ly = y + rh;
+                            let _ = FillRect(
+                                dc,
+                                &RECT { left: body.left, top: ly, right: body.right, bottom: ly + (1.0 * cs).max(1.0) as i32 },
+                                line_br,
+                            );
+                        }
+                        y += rh;
+                    }
+                    let _ = DeleteObject(HGDIOBJ(line_br.0));
+                    y += (5.0 * cs) as i32;
+                    li = j2;
                     continue;
                 }
-                if !table.is_empty() {
-                    y = pv_draw_table(dc, f.mono, body, &pal, &table, y, cs);
-                    table.clear();
-                    if y > body.bottom - 6 {
-                        more = true;
-                        break;
-                    }
+                if kind == 8 {
+                    y += (8.0 * cs) as i32;
+                    li += 1;
+                    continue;
                 }
-                let mut t: Vec<u16> = ln.text.encode_utf16().collect();
-                match ln.kind {
-                    8 => {
-                        y += (8.0 * cs) as i32;
-                    }
-                    7 => {
-                        let sep = CreateSolidBrush(rgb(mixc(pal.edge, pal.paper, 0.35)));
-                        let yy = y + (5.0 * cs) as i32;
-                        let _ = FillRect(dc, &RECT { left: body.left, top: yy, right: body.right, bottom: yy + (1.0 * cs).max(1.0) as i32 }, sep);
-                        let _ = DeleteObject(HGDIOBJ(sep.0));
-                        y += (14.0 * cs) as i32;
-                    }
-                    1 | 2 | 3 => {
-                        let font = if ln.kind == 1 { f.h1 } else if ln.kind == 2 { f.h2 } else { f.h3 };
-                        let gap = if ln.kind == 1 { 9.0 } else { 6.0 };
-                        let mut r = RECT { left: body.left, top: y, right: body.right, bottom: body.bottom };
-                        let _ = SelectObject(dc, HGDIOBJ(font as *mut c_void));
-                        let _ = SetBkMode(dc, TRANSPARENT);
-                        let _ = SetTextColor(dc, rgb(pal.ink));
-                        if t.is_empty() {
-                            // ⚠️ 空 Vec 的 as_ptr() 是悬垂指针，DrawTextW（哪怕 CALCRECT）会 AV
-                            y += (22.0 * cs) as i32;
-                        } else {
-                            let mut calc = r;
-                            let _ = DrawTextW(dc, &mut t, &mut calc, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
-                            r.bottom = calc.bottom;
-                            let _ = DrawTextW(dc, &mut t, &mut r, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
-                            y = calc.bottom + (gap * cs) as i32;
-                        }
-                    }
-                    5 => {
-                        let mut r = RECT { left: body.left + (12.0 * cs) as i32, top: y, right: body.right, bottom: body.bottom };
-                        let _ = SelectObject(dc, HGDIOBJ(f.body as *mut c_void));
-                        let _ = SetBkMode(dc, TRANSPARENT);
-                        let _ = SetTextColor(dc, rgb(mixc(pal.edge, pal.ink, 0.48)));
-                        if t.is_empty() {
-                            y += (19.0 * cs) as i32;
-                        } else {
-                            let mut calc = r;
-                            let _ = DrawTextW(dc, &mut t, &mut calc, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
-                            r.bottom = calc.bottom;
-                            let _ = DrawTextW(dc, &mut t, &mut r, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
-                            let bar = CreateSolidBrush(rgb(mixc(pal.edge, pal.paper, 0.55)));
-                            let _ = FillRect(dc, &RECT { left: body.left, top: y + (2.0 * cs) as i32, right: body.left + (2.0 * cs).max(2.0) as i32, bottom: calc.bottom - (2.0 * cs) as i32 }, bar);
-                            let _ = DeleteObject(HGDIOBJ(bar.0));
-                            y = calc.bottom + (5.0 * cs) as i32;
-                        }
-                    }
-                    _ => {
-                        let indent = if ln.kind == 4 { (14.0 * cs) as i32 } else { 0 };
-                        let mut r = RECT { left: body.left + indent, top: y, right: body.right, bottom: body.bottom };
-                        let body_font = if st.pv_mono { f.mono } else { f.body };
-                        let _ = SelectObject(dc, HGDIOBJ(body_font as *mut c_void));
-                        let _ = SetBkMode(dc, TRANSPARENT);
-                        let _ = SetTextColor(dc, rgb(pal.ink));
-                        if t.is_empty() {
-                            y += (19.0 * cs) as i32;
-                        } else {
-                            let mut calc = r;
-                            let _ = DrawTextW(dc, &mut t, &mut calc, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
-                            r.bottom = calc.bottom;
-                            let _ = DrawTextW(dc, &mut t, &mut r, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
-                            y = calc.bottom + (5.0 * cs) as i32;
-                        }
-                    }
+                if kind == 7 {
+                    let sep = CreateSolidBrush(rgb(mixc(pal.edge, pal.paper, 0.35)));
+                    let yy = y + (5.0 * cs) as i32;
+                    let _ = FillRect(dc, &RECT { left: body.left, top: yy, right: body.right, bottom: yy + (1.0 * cs).max(1.0) as i32 }, sep);
+                    let _ = DeleteObject(HGDIOBJ(sep.0));
+                    y += (14.0 * cs) as i32;
+                    li += 1;
+                    continue;
                 }
-            }
-            if !code.is_empty() && y <= body.bottom - 6 {
-                let _ = pv_draw_code(dc, f.mono, body, &pal, &code, y);
-            }
-            if !table.is_empty() && y <= body.bottom - 6 {
-                let _ = pv_draw_table(dc, f.mono, body, &pal, &table, y, cs);
+                // ── 普通文本（正文/标题/列表/引用）──
+                let (font, gap, indent, color) = match kind {
+                    1 => (f.h1, 9, 0, pal.ink),
+                    2 => (f.h2, 6, 0, pal.ink),
+                    3 => (f.h3, 5, 0, pal.ink),
+                    4 => (body_font, 6, (14.0 * cs) as i32, pal.ink),
+                    5 => (f.body, 5, (12.0 * cs) as i32, mixc(pal.edge, pal.ink, 0.48)),
+                    _ => (body_font, 6, 0, pal.ink),
+                };
+                let chars: Vec<char> = st.pv_lines[li].text.chars().collect();
+                let lh = pv_line_h(dc, font);
+                if chars.is_empty() {
+                    y += lh + (gap as f32 * cs) as i32;
+                    li += 1;
+                    continue;
+                }
+                let segs = pv_layout_line(dc, font, &chars, body.left + indent, body.right - body.left - indent);
+                let _ = SelectObject(dc, HGDIOBJ(font as *mut c_void));
+                let _ = SetBkMode(dc, TRANSPARENT);
+                let _ = SetTextColor(dc, rgb(color));
+                if kind == 5 && !segs.is_empty() {
+                    let bar = CreateSolidBrush(rgb(mixc(pal.edge, pal.paper, 0.55)));
+                    let bar_w = ((2.0 * cs).round() as i32).max(2);
+                    let _ = FillRect(dc, &RECT {
+                        left: body.left,
+                        top: y + (2.0 * cs) as i32,
+                        right: body.left + bar_w,
+                        bottom: y + segs.len() as i32 * lh - (2.0 * cs) as i32,
+                    }, bar);
+                    let _ = DeleteObject(HGDIOBJ(bar.0));
+                }
+                for (a, b, xs) in segs {
+                    let text: String = chars[a..b].iter().collect();
+                    if !text.is_empty() {
+                        let mut t: Vec<u16> = text.encode_utf16().collect();
+                        let mut r = RECT { left: body.left + indent, top: y, right: body.right, bottom: y + lh };
+                        let _ = DrawTextW(dc, &mut t, &mut r, DT_SINGLELINE | DT_TOP | DT_NOPREFIX);
+                    }
+                    vis.push(VisLine { li, c0: a, c1: b, top: y, h: lh, xs });
+                    y += lh;
+                }
+                y += (gap as f32 * cs) as i32;
+                li += 1;
             }
             let _ = RestoreDC(dc, saved);
+            // 选区高亮（逐字，跨折行按段铺）
+            if let Some(((l1, o1), (l2, o2))) = pv_sel_range_chars(st) {
+                for v in vis.iter() {
+                    if v.li < l1 || v.li > l2 {
+                        continue;
+                    }
+                    let a = if v.li == l1 { o1.max(v.c0) } else { v.c0 };
+                    let b = if v.li == l2 { o2.min(v.c1) } else { v.c1 };
+                    if b > a {
+                        let x0 = v.xs[(a - v.c0).min(v.xs.len() - 1)];
+                        let x1 = v.xs[(b - v.c0).min(v.xs.len() - 1)].max(x0 + 1);
+                        // ⚠️ 必须裁进正文区：滚动后上面那些行的 y 是负的，
+                        //    不裁就会把高亮涂到标题甚至卡片外面（用户 2026-11-27 截图）。
+                        let top = v.top.max(body.top - 2);
+                        let bottom = (v.top + v.h).min(body.bottom + 2);
+                        let left = (x0 - 1).max(body.left - 8);
+                        let right = (x1 + 1).min(body.right + 8);
+                        if bottom > top && right > left {
+                            sel_rects.push(RECT { left, top, right, bottom });
+                        }
+                    }
+                }
+            }
+            st.pv_vis = vis;
+            st.pv_override = override_txt;
             st.pv_more = more;
             st.pv_content_bottom = y;
             st.pv_body_bottom = body.bottom;
@@ -35779,6 +38629,27 @@ unsafe fn pv_render(st: &mut State) {
             let _ = SetBkMode(dc, TRANSPARENT);
             let _ = SetTextColor(dc, rgb(mixc(pal.edge, pal.ink, 0.40)));
             let _ = DrawTextW(dc, &mut t, &mut r, DT_SINGLELINE | DT_CENTER | DT_NOPREFIX);
+        }
+    }
+    // ②.5 选区底色（淡淡的墨色，盖在字上像系统选区）
+    if !sel_rects.is_empty() {
+        let n = (w * h * 4) as usize;
+        let buf = std::slice::from_raw_parts_mut(st.pv_bits as *mut u8, n);
+        let ink = pal.ink;
+        for r in &sel_rects {
+            let (x0, x1) = (r.left.max(0), r.right.min(w));
+            let (y0, y1) = (r.top.max(0), r.bottom.min(h));
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let o = ((y * w + x) * 4) as usize;
+                    let mix = |c: u8, k: u8| -> u8 {
+                        (c as f32 + (k as f32 - c as f32) * 0.16).clamp(0.0, 255.0) as u8
+                    };
+                    buf[o] = mix(buf[o], ink.2);
+                    buf[o + 1] = mix(buf[o + 1], ink.1);
+                    buf[o + 2] = mix(buf[o + 2], ink.0);
+                }
+            }
         }
     }
     // ③ GDI 会把 alpha 通道写坏 → 按 SDF 重算覆盖率，再预乘（ULW 要求）
@@ -35887,6 +38758,10 @@ unsafe fn preview_close(st: &mut State) {
     }
     st.pv_shown = false;
     st.pv_close_hover = false;
+    st.pv_copy_hover = false;
+    st.pv_vis.clear();
+    st.pv_sel_a = None;
+    st.pv_sel_b = None;
     st.pv_path.clear();
     st.pv_lines.clear();
     st.pv_img = None;
@@ -35978,7 +38853,10 @@ unsafe extern "system" fn preview_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             let _ = ScreenToClient(hwnd, &mut pt);
-            let cur = if st.pv_shown && st.pv_w > 0 && in_rect(pv_close_rect(st), pt.x, pt.y) {
+            let cur = if st.pv_shown
+                && st.pv_w > 0
+                && (in_rect(pv_close_rect(st), pt.x, pt.y) || in_rect(pv_copy_rect(st), pt.x, pt.y))
+            {
                 LoadCursorW(None, IDC_HAND).unwrap_or(HCURSOR(ptr::null_mut()))
             } else {
                 LoadCursorW(None, IDC_ARROW).unwrap_or(HCURSOR(ptr::null_mut()))
@@ -35991,9 +38869,27 @@ unsafe extern "system" fn preview_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
             let st = state_of(hwnd);
             let x = (l.0 & 0xFFFF) as i16 as i32;
             let y = ((l.0 >> 16) & 0xFFFF) as i16 as i32;
-            let hov = st.pv_shown && st.pv_w > 0 && in_rect(pv_close_rect(st), x, y);
-            if hov != st.pv_close_hover {
-                st.pv_close_hover = hov;
+            if st.pv_drag_sel {
+                // 3px 阈值：单击时手抖不算拖选
+                if let Some((px, py)) = st.pv_press {
+                    if (x - px).abs() < 3 && (y - py).abs() < 3 {
+                        return LRESULT(0);
+                    }
+                }
+                if let Some(pos) = pv_hit_sel(st, x, y) {
+                    if st.pv_sel_b != Some(pos) {
+                        st.pv_sel_b = Some(pos);
+                        pv_render(st);
+                        preview_present(st);
+                    }
+                }
+                return LRESULT(0);
+            }
+            let hc = st.pv_shown && st.pv_w > 0 && in_rect(pv_close_rect(st), x, y);
+            let hp = st.pv_shown && st.pv_w > 0 && in_rect(pv_copy_rect(st), x, y);
+            if hc != st.pv_close_hover || hp != st.pv_copy_hover {
+                st.pv_close_hover = hc;
+                st.pv_copy_hover = hp;
                 pv_render(st);
                 preview_present(st);
             }
@@ -36009,8 +38905,9 @@ unsafe extern "system" fn preview_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
         }
         WM_MOUSELEAVE_MSG => {
             let st = state_of(hwnd);
-            if st.pv_close_hover {
+            if st.pv_close_hover || st.pv_copy_hover {
                 st.pv_close_hover = false;
+                st.pv_copy_hover = false;
                 pv_render(st);
                 preview_present(st);
             }
@@ -36020,9 +38917,59 @@ unsafe extern "system" fn preview_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
             let st = state_of(hwnd);
             let x = (l.0 & 0xFFFF) as i16 as i32;
             let y = ((l.0 >> 16) & 0xFFFF) as i16 as i32;
-            if st.pv_shown && st.pv_w > 0 && in_rect(pv_close_rect(st), x, y) {
-                preview_close(st);
+            if !st.pv_shown || st.pv_w <= 0 {
+                return LRESULT(0);
             }
+            if in_rect(pv_close_rect(st), x, y) {
+                preview_close(st);
+                return LRESULT(0);
+            }
+            if in_rect(pv_copy_rect(st), x, y) {
+                let _ = preview_copy(st);
+                return LRESULT(0);
+            }
+            // 点一下正文 = 取消选区；按住拖 = 从落点开始选
+            if st.pv_kind == 0 && in_rect(pv_body_rect(st), x, y) {
+                st.pv_press = Some((x, y));
+                if let Some(pos) = pv_hit_sel(st, x, y) {
+                    st.pv_sel_a = Some(pos);
+                    st.pv_sel_b = Some(pos);
+                    st.pv_drag_sel = true;
+                    use windows::Win32::UI::Input::KeyboardAndMouse::SetCapture;
+                    let _ = SetCapture(hwnd);
+                    pv_render(st);
+                    preview_present(st);
+                }
+            } else if st.pv_sel_a.is_some() {
+                // 点标题/空白 = 取消选区
+                st.pv_sel_a = None;
+                st.pv_sel_b = None;
+                pv_render(st);
+                preview_present(st);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let st = state_of(hwnd);
+            if st.pv_drag_sel {
+                st.pv_drag_sel = false;
+                st.pv_press = None;
+                // 按下又原地松开（没到阈值）= 只是点了下，不要留任何"选中"
+                if st.pv_sel_a == st.pv_sel_b {
+                    st.pv_sel_a = None;
+                    st.pv_sel_b = None;
+                    pv_render(st);
+                    preview_present(st);
+                }
+                use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+                let _ = ReleaseCapture();
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONDOWN => {
+            // 右键 = 复制（有选区复制选区，没有复制全部）
+            let st = state_of(hwnd);
+            let _ = preview_copy(st);
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
@@ -36687,6 +39634,15 @@ fn main() {
             st.ini_path = format!("{}/settings.ini", dir);
             load_ini(&mut st);
             preview_load(&mut st, &file);
+            if std::env::var("PIPIE_PV_SEL").is_ok() {
+                st.pv_sel_a = Some((1, 0));
+                st.pv_sel_b = Some((3, 5));
+            }
+            if let Ok(v) = std::env::var("PIPIE_PV_SCROLL") {
+                if let Ok(n) = v.trim().parse::<i32>() {
+                    st.pv_scroll = n;
+                }
+            }
             for (name, dark) in [("preview_dark", true), ("preview_light", false)] {
                 st.glass_liquid = dark;
                 pv_render(&mut st);
@@ -36698,6 +39654,27 @@ fn main() {
         return;
     }
     // 诊断：抽 Office 正文（docx 走自带解析，doc 走 IFilter）
+    if args.len() >= 4 && args[1] == "--pdf-page" {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            );
+            match pdf_page_png(&args[2]) {
+                Some(b) => {
+                    let _ = std::fs::write(&args[3], &b);
+                    println!("[pdfpage] ok {} bytes", b.len());
+                }
+                None => println!("[pdfpage] none"),
+            }
+        }
+        return;
+    }
+    if args.len() >= 4 && args[1] == "--pdf-text" {
+        // 子进程模式：只抽 PDF 文本写文件，不建 UI（崩溃也只死自己）
+        let ok = pdf_text_child(&args[2], &args[3]);
+        std::process::exit(if ok { 0 } else { 1 });
+    }
     if args.len() >= 3 && args[1] == "--filter-text" {
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(
@@ -36710,6 +39687,8 @@ fn main() {
                     ls.iter().take(30).map(|l| format!("[{}] {}", l.kind, l.text)).collect::<Vec<_>>().join("
 ")
                 })
+            } else if ext == "pdf" {
+                pdf_text(&args[2], 65536)
             } else if ext == "doc" {
                 std::fs::read(&args[2])
                     .ok()
@@ -36744,6 +39723,10 @@ fn main() {
             st.ini_path = format!("{}/settings.ini", dir);
             load_ini(&mut st);
             init_fonts(&mut st);
+            if let Some(idx) = idx_load() {
+                *SR_IDX.lock().unwrap_or_else(|e| e.into_inner()) = Some(idx);
+                SR_READY.store(true, Ordering::SeqCst);
+            }
             st.sr_q = "周报".to_string();
             // 有真索引就用真的（看排序），没有就给一组演示数据（看排版）
             if let Some(idx) = idx_load() {
@@ -36757,6 +39740,7 @@ fn main() {
                     mtime: unix_now() as u32 - 3600 * 30,
                     size_kb: kb,
                     is_dir: false,
+                    snippet: None,
                 };
                 st.sr_hits = vec![
                     mk("产品演示&技术支持 工作周报1.13.xlsx", r"E:\xwechat_files\msg\file\2023-01", 12, 70),
@@ -36772,14 +39756,40 @@ fn main() {
             }
             st.sr_note = "12ms".to_string();
             st.sr_sort = 0;
+            if let Ok(v) = std::env::var("PIPIE_SR_SORT") {
+                let parts: Vec<&str> = v.split(':').collect();
+                if let Ok(k) = parts[0].trim().parse::<u8>() {
+                    st.sr_sort = k.min(4);
+                    st.sr_sort_dir = parts.get(1).map(|x| x.trim() == "1").unwrap_or(k == 1);
+                }
+            }
+            if let Ok(v) = std::env::var("PIPIE_SR_HOVERROW") {
+                if let Ok(n) = v.trim().parse::<usize>() {
+                    st.sr_row_hover = Some(n);
+                }
+            }
+            if std::env::var_os("PIPIE_SR_BTNHOVER").is_some() {
+                st.sr_btn_hover = true;
+            }
+            if std::env::var_os("PIPIE_SR_MULTI").is_some() {
+                st.sr_multi = vec![1, 2];
+            }
+            if std::env::var("PIPIE_SNIPPET_DEMO").is_ok() {
+                if let Some(h) = st.sr_hits.get_mut(1) {
+                    h.snippet = Some("…正文里提到了周报模板和写作规范，点开可以看详情…".to_string());
+                }
+            }
             sr_rows_fill(&mut st);
+            if std::env::var_os("PIPIE_SR_MULTI").is_some() && st.sr_rows.len() > 2 {
+                st.sr_multi = vec![1, 2];
+            }
             for (name, dark) in [("search_dark", true), ("search_light", false)] {
                 st.glass_liquid = dark;
                 card_render(&mut st, Card::Search);
                 dump_card_bmp(name, &dir, &st);
             }
             if std::env::var("PIPIE_SR_TYPEOPEN").is_ok() {
-                st.sr_type = 1;
+                st.sr_types = vec![1];
                 sr_rows_fill(&mut st);
                 st.sr_type_open = true;
                 st.sr_type_hover = Some(1);
@@ -36790,8 +39800,27 @@ fn main() {
                 card_render(&mut st, Card::Search);
                 dump_card_bmp("search_type_dark", &dir, &st);
                 st.sr_type_open = false;
-                st.sr_type = 0;
+                st.sr_types.clear();
                 st.sr_type_hover = None;
+                sr_rows_fill(&mut st);
+            }
+            if std::env::var("PIPIE_SR_FILTEROPEN").is_ok() {
+                st.sr_ftime = 2;
+                st.sr_fsize = 1;
+                st.sr_fscope = 1;
+                sr_rows_fill(&mut st);
+                st.sr_fopen = true;
+                st.sr_fhover = Some(2 * 16 + 1);
+                for (name, dark) in [("search_filter_light", false), ("search_filter_dark", true)] {
+                    st.glass_liquid = dark;
+                    card_render(&mut st, Card::Search);
+                    dump_card_bmp(name, &dir, &st);
+                }
+                st.sr_fopen = false;
+                st.sr_fhover = None;
+                st.sr_ftime = 0;
+                st.sr_fsize = 0;
+                st.sr_fscope = 0;
                 sr_rows_fill(&mut st);
             }
             // 目录聚合：折叠态 + 展开第一个目录
