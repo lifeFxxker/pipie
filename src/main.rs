@@ -32868,6 +32868,7 @@ unsafe fn updater_apply(new_path: &str, target: &str, parent_pid: u32) {
 
 const IDX_MAGIC: &[u8; 8] = b"PIGOIDX2";
 const IDX_MAGIC3: &[u8; 8] = b"PIGOIDX3";
+const IDX_MAGIC4: &[u8; 8] = b"PIGOIDX4";
 /// `is_dir` 的最高位兼作墓碑：实时补丁只追加新条目 + 标记旧条目删除，
 /// 不再整份复制 60MB 索引（Everything 式的增量）。检索/序列化都跳过墓碑。
 pub const IDX_DEAD: u8 = 0x80;
@@ -33188,14 +33189,17 @@ pub fn idx_path() -> String {
     format!("{}\\idx\\files.idx", config_dir())
 }
 
+/// v4 段表：22 个 section 的起始偏移（全部 8 字节对齐），mmap 侧按表切片即可。
+pub const V4_SECS: usize = 22;
+pub const V4_HEADER: usize = 256;
+
 pub fn idx_save(idx: &FileIdx) -> std::io::Result<()> {
     use std::io::Write;
     let path = idx_path();
     if let Some(p) = std::path::Path::new(&path).parent() {
         let _ = std::fs::create_dir_all(p);
     }
-    // 只落盘活条目/活目录（墓碑跳过）；dir_id 重映射。arena 原样写（墓碑留下的空洞随
-    // 下次压实回收，省得保存时再做一次 60MB 拷贝）。
+    // 只落盘活条目/活目录（墓碑跳过）；dir_id 重映射。
     let mut remap: Vec<u32> = vec![u32::MAX; idx.dirs.len()];
     let mut ndirs = 0u32;
     for d in 0..idx.dirs.len() {
@@ -33205,100 +33209,218 @@ pub fn idx_save(idx: &FileIdx) -> std::io::Result<()> {
         remap[d] = ndirs;
         ndirs += 1;
     }
+    let nent = idx.live_len() as u32;
+    let mut dir_off: Vec<u32> = Vec::with_capacity(ndirs as usize);
+    let mut dir_len: Vec<u16> = Vec::with_capacity(ndirs as usize);
+    let mut dir_bytes: Vec<u8> = Vec::new();
+    let mut dcl_off: Vec<u32> = Vec::with_capacity(ndirs as usize);
+    let mut dcl_len: Vec<u16> = Vec::with_capacity(ndirs as usize);
+    let mut dcl_bytes: Vec<u8> = Vec::new();
+    for d in 0..idx.dirs.len() {
+        if remap[d] == u32::MAX {
+            continue;
+        }
+        let a = idx.dirs[d].as_bytes();
+        dir_off.push(dir_bytes.len() as u32);
+        dir_len.push(a.len().min(u16::MAX as usize) as u16);
+        dir_bytes.extend_from_slice(a);
+        let b = idx.dirs_lc[d].as_bytes();
+        dcl_off.push(dcl_bytes.len() as u32);
+        dcl_len.push(b.len().min(u16::MAX as usize) as u16);
+        dcl_bytes.extend_from_slice(b);
+    }
+    let sizes: [usize; V4_SECS] = [
+        dir_off.len() * 4,
+        dir_len.len() * 2,
+        dir_bytes.len(),
+        dcl_off.len() * 4,
+        dcl_len.len() * 2,
+        dcl_bytes.len(),
+        idx.names.len(),
+        idx.names_lc.len(),
+        idx.py_ini.len(),
+        idx.py_full.len(),
+        nent as usize * 4,
+        nent as usize * 2,
+        nent as usize * 4,
+        nent as usize * 2,
+        nent as usize * 4,
+        nent as usize * 2,
+        nent as usize * 4,
+        nent as usize * 2,
+        nent as usize * 4,
+        nent as usize * 4,
+        nent as usize * 4,
+        nent as usize,
+    ];
+    let mut offs = [0u64; V4_SECS];
+    let mut at = V4_HEADER;
+    for i in 0..V4_SECS {
+        at = (at + 7) & !7;
+        offs[i] = at as u64;
+        at += sizes[i];
+    }
+    let align8 = |n: usize| (n + 7) & !7;
     let tmp = format!("{path}.tmp");
     {
         let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(IDX_MAGIC3)?;
-        f.write_all(&ndirs.to_le_bytes())?;
-        f.write_all(&(idx.live_len() as u32).to_le_bytes())?;
-        f.write_all(&(idx.names.len() as u32).to_le_bytes())?;
-        f.write_all(&(idx.py_ini.len() as u32).to_le_bytes())?;
-        f.write_all(&(idx.py_full.len() as u32).to_le_bytes())?;
-        f.write_all(&idx.built_at.to_le_bytes())?;
-        for d in 0..idx.dirs.len() {
-            if remap[d] == u32::MAX {
+        let mut hdr = [0u8; V4_HEADER];
+        hdr[0..8].copy_from_slice(IDX_MAGIC4);
+        hdr[8..12].copy_from_slice(&ndirs.to_le_bytes());
+        hdr[12..16].copy_from_slice(&nent.to_le_bytes());
+        hdr[16..24].copy_from_slice(&idx.built_at.to_le_bytes());
+        hdr[24..28].copy_from_slice(&(idx.names.len() as u32).to_le_bytes());
+        hdr[28..32].copy_from_slice(&(idx.names_lc.len() as u32).to_le_bytes());
+        hdr[32..36].copy_from_slice(&(idx.py_ini.len() as u32).to_le_bytes());
+        hdr[36..40].copy_from_slice(&(idx.py_full.len() as u32).to_le_bytes());
+        for i in 0..V4_SECS {
+            hdr[40 + i * 8..48 + i * 8].copy_from_slice(&offs[i].to_le_bytes());
+        }
+        f.write_all(&hdr)?;
+        let pad_to = |f: &mut std::fs::File, target: u64, cur: &mut usize| -> std::io::Result<()> {
+            while (*cur as u64) < target {
+                f.write_all(&[0u8])?;
+                *cur += 1;
+            }
+            Ok(())
+        };
+        let mut cur = V4_HEADER;
+        let mut wsec = |f: &mut std::fs::File, i: usize, data: &[u8], cur: &mut usize| -> std::io::Result<()> {
+            pad_to(f, offs[i], cur)?;
+            f.write_all(data)?;
+            *cur += data.len();
+            Ok(())
+        };
+        let u32v = |v: &[u32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let u16v = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        wsec(&mut f, 0, &u32v(&dir_off), &mut cur)?;
+        wsec(&mut f, 1, &u16v(&dir_len), &mut cur)?;
+        wsec(&mut f, 2, &dir_bytes, &mut cur)?;
+        wsec(&mut f, 3, &u32v(&dcl_off), &mut cur)?;
+        wsec(&mut f, 4, &u16v(&dcl_len), &mut cur)?;
+        wsec(&mut f, 5, &dcl_bytes, &mut cur)?;
+        wsec(&mut f, 6, &idx.names, &mut cur)?;
+        wsec(&mut f, 7, &idx.names_lc, &mut cur)?;
+        wsec(&mut f, 8, &idx.py_ini, &mut cur)?;
+        wsec(&mut f, 9, &idx.py_full, &mut cur)?;
+        let mut name_off: Vec<u32> = Vec::with_capacity(nent as usize);
+        let mut name_len: Vec<u16> = Vec::with_capacity(nent as usize);
+        let mut lc_off: Vec<u32> = Vec::with_capacity(nent as usize);
+        let mut lc_len: Vec<u16> = Vec::with_capacity(nent as usize);
+        let mut ini_off: Vec<u32> = Vec::with_capacity(nent as usize);
+        let mut ini_len: Vec<u16> = Vec::with_capacity(nent as usize);
+        let mut full_off: Vec<u32> = Vec::with_capacity(nent as usize);
+        let mut full_len: Vec<u16> = Vec::with_capacity(nent as usize);
+        let mut dir_id: Vec<u32> = Vec::with_capacity(nent as usize);
+        let mut mt: Vec<u32> = Vec::with_capacity(nent as usize);
+        let mut sz: Vec<u32> = Vec::with_capacity(nent as usize);
+        let mut isd: Vec<u8> = Vec::with_capacity(nent as usize);
+        for i in 0..idx.len() {
+            if !idx.is_live(i) {
                 continue;
             }
-            let s = &idx.dirs[d];
-            f.write_all(&(s.len() as u32).to_le_bytes())?;
-            f.write_all(s.as_bytes())?;
+            name_off.push(idx.name_off[i]);
+            name_len.push(idx.name_len[i]);
+            lc_off.push(idx.name_lc_off[i]);
+            lc_len.push(idx.name_lc_len[i]);
+            ini_off.push(idx.ini_off[i]);
+            ini_len.push(idx.ini_len[i]);
+            full_off.push(idx.full_off[i]);
+            full_len.push(idx.full_len[i]);
+            dir_id.push(remap[idx.dir_id[i] as usize]);
+            mt.push(idx.mtime[i]);
+            sz.push(idx.size_kb[i]);
+            isd.push(idx.is_dir[i] & 1);
         }
-        f.write_all(&idx.names)?;
-        for i in 0..idx.len() {
-            if idx.is_live(i) {
-                f.write_all(&idx.name_off[i].to_le_bytes())?;
-            }
-        }
-        for i in 0..idx.len() {
-            if idx.is_live(i) {
-                f.write_all(&idx.name_len[i].to_le_bytes())?;
-            }
-        }
-        for i in 0..idx.len() {
-            if idx.is_live(i) {
-                f.write_all(&remap[idx.dir_id[i] as usize].to_le_bytes())?;
-            }
-        }
-        for i in 0..idx.len() {
-            if idx.is_live(i) {
-                f.write_all(&idx.mtime[i].to_le_bytes())?;
-            }
-        }
-        for i in 0..idx.len() {
-            if idx.is_live(i) {
-                f.write_all(&idx.size_kb[i].to_le_bytes())?;
-            }
-        }
-        for i in 0..idx.len() {
-            if idx.is_live(i) {
-                f.write_all(&[idx.is_dir[i] & 1])?;
-            }
-        }
-        f.write_all(&idx.py_ini)?;
-        f.write_all(&idx.py_full)?;
-        for i in 0..idx.len() {
-            if idx.is_live(i) {
-                f.write_all(&idx.ini_off[i].to_le_bytes())?;
-            }
-        }
-        for i in 0..idx.len() {
-            if idx.is_live(i) {
-                f.write_all(&idx.ini_len[i].to_le_bytes())?;
-            }
-        }
-        for i in 0..idx.len() {
-            if idx.is_live(i) {
-                f.write_all(&idx.full_off[i].to_le_bytes())?;
-            }
-        }
-        for i in 0..idx.len() {
-            if idx.is_live(i) {
-                f.write_all(&idx.full_len[i].to_le_bytes())?;
-            }
-        }
-        // v3 追加块：小写名 arena + 偏移数组 + 目录小写（mmap 读路径直接用）
-        f.write_all(&(idx.names_lc.len() as u32).to_le_bytes())?;
-        f.write_all(&idx.names_lc)?;
-        for i in 0..idx.len() {
-            if idx.is_live(i) {
-                f.write_all(&idx.name_lc_off[i].to_le_bytes())?;
-            }
-        }
-        for i in 0..idx.len() {
-            if idx.is_live(i) {
-                f.write_all(&idx.name_lc_len[i].to_le_bytes())?;
-            }
-        }
-        for d in 0..idx.dirs.len() {
-            if remap[d] == u32::MAX {
-                continue;
-            }
-            let lc = idx.dirs_lc[d].as_bytes();
-            f.write_all(&(lc.len() as u32).to_le_bytes())?;
-            f.write_all(lc)?;
-        }
+        wsec(&mut f, 10, &u32v(&name_off), &mut cur)?;
+        wsec(&mut f, 11, &u16v(&name_len), &mut cur)?;
+        wsec(&mut f, 12, &u32v(&lc_off), &mut cur)?;
+        wsec(&mut f, 13, &u16v(&lc_len), &mut cur)?;
+        wsec(&mut f, 14, &u32v(&ini_off), &mut cur)?;
+        wsec(&mut f, 15, &u16v(&ini_len), &mut cur)?;
+        wsec(&mut f, 16, &u32v(&full_off), &mut cur)?;
+        wsec(&mut f, 17, &u16v(&full_len), &mut cur)?;
+        wsec(&mut f, 18, &u32v(&dir_id), &mut cur)?;
+        wsec(&mut f, 19, &u32v(&mt), &mut cur)?;
+        wsec(&mut f, 20, &u32v(&sz), &mut cur)?;
+        wsec(&mut f, 21, &isd, &mut cur)?;
+        let _ = align8;
     }
     std::fs::rename(&tmp, &path)
+}
+
+fn idx_load_v4(b: &[u8]) -> Option<FileIdx> {
+    if b.len() < V4_HEADER {
+        return None;
+    }
+    let g32 = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) as usize;
+    let g64 = |o: usize| u64::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7]]);
+    let ndirs = g32(8);
+    let nent = g32(12);
+    let built = g64(16);
+    let n_names = g32(24);
+    let n_names_lc = g32(28);
+    let n_pyini = g32(32);
+    let n_pyfull = g32(36);
+    let mut offs = [0usize; V4_SECS];
+    for i in 0..V4_SECS {
+        offs[i] = g64(40 + i * 8) as usize;
+    }
+    let sizes = [
+        ndirs * 4, ndirs * 2, 0usize, ndirs * 4, ndirs * 2, 0usize,
+        n_names, n_names_lc, n_pyini, n_pyfull,
+        nent * 4, nent * 2, nent * 4, nent * 2, nent * 4, nent * 2, nent * 4, nent * 2,
+        nent * 4, nent * 4, nent * 4, nent,
+    ];
+    for i in 0..V4_SECS {
+        let sz = if i == 2 || i == 5 {
+            // 目录字节池：用下一段的起点估算
+            offs[i + 1].saturating_sub(offs[i])
+        } else {
+            sizes[i]
+        };
+        if offs[i] > b.len() || offs[i].saturating_add(sz) > b.len() {
+            return None;
+        }
+    }
+    if ndirs > 500_000 || nent > IDX_MAX_ENTRIES {
+        return None;
+    }
+    let u32_at = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+    let u16_at = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
+    let mut idx = FileIdx::new();
+    idx.built_at = built;
+    let dbytes = &b[offs[2]..offs[3]];
+    let dclbytes = &b[offs[5]..offs[6]];
+    for d in 0..ndirs {
+        let o = u32_at(offs[0] + d * 4) as usize;
+        let l = u16_at(offs[1] + d * 2) as usize;
+        idx.dirs.push(String::from_utf8_lossy(&dbytes[o..o + l]).to_string());
+    }
+    for d in 0..ndirs {
+        let o = u32_at(offs[3] + d * 4) as usize;
+        let l = u16_at(offs[4] + d * 2) as usize;
+        idx.dirs_lc.push(String::from_utf8_lossy(&dclbytes[o..o + l]).to_string());
+    }
+    idx.names.extend_from_slice(&b[offs[6]..offs[6] + n_names]);
+    idx.names_lc.extend_from_slice(&b[offs[7]..offs[7] + n_names_lc]);
+    for e in 0..nent {
+        idx.name_off.push(u32_at(offs[10] + e * 4));
+        idx.name_len.push(u16_at(offs[11] + e * 2));
+        idx.name_lc_off.push(u32_at(offs[12] + e * 4));
+        idx.name_lc_len.push(u16_at(offs[13] + e * 2));
+        idx.ini_off.push(u32_at(offs[14] + e * 4));
+        idx.ini_len.push(u16_at(offs[15] + e * 2));
+        idx.full_off.push(u32_at(offs[16] + e * 4));
+        idx.full_len.push(u16_at(offs[17] + e * 2));
+        idx.dir_id.push(u32_at(offs[18] + e * 4));
+        idx.mtime.push(u32_at(offs[19] + e * 4));
+        idx.size_kb.push(u32_at(offs[20] + e * 4));
+        idx.is_dir.push(b[offs[21] + e] & 1);
+    }
+    idx.py_ini.extend_from_slice(&b[offs[8]..offs[8] + n_pyini]);
+    idx.py_full.extend_from_slice(&b[offs[9]..offs[9] + n_pyfull]);
+    Some(idx)
 }
 
 fn rd_u32(b: &[u8], p: &mut usize) -> std::io::Result<u32> {
@@ -33312,8 +33434,11 @@ fn rd_u32(b: &[u8], p: &mut usize) -> std::io::Result<u32> {
 
 pub fn idx_load() -> Option<FileIdx> {
     let b = std::fs::read(idx_path()).ok()?;
-    if b.len() < 20 || (&b[0..8] != IDX_MAGIC && &b[0..8] != IDX_MAGIC3) {
+    if b.len() < 20 || (&b[0..8] != IDX_MAGIC && &b[0..8] != IDX_MAGIC3 && &b[0..8] != IDX_MAGIC4) {
         return None;
+    }
+    if &b[0..8] == IDX_MAGIC4 {
+        return idx_load_v4(&b);
     }
     let is_v3 = &b[0..8] == IDX_MAGIC3;
     let mut p = 8usize;
@@ -34466,28 +34591,58 @@ pub struct FileHit {
     pub snippet: Option<String>,
 }
 
-/// 分词（空格）都命中：优先文件名，其次目录路径；命中位置/完整度给分，再叠 mtime 新鲜度。
-pub fn idx_search(idx: &FileIdx, query: &str, limit: usize, now: u32) -> Vec<FileHit> {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
-        return Vec::new();
-    }
-    let toks: Vec<&[u8]> = q.split_whitespace().map(|t| t.as_bytes()).collect();
-    if toks.is_empty() {
-        return Vec::new();
-    }
-    let mut hits: Vec<FileHit> = Vec::new();
-    let cap = (limit.saturating_mul(8)).max(400);
-    // 目录小写字符串的逐条检查很贵（每个文件都做一次）。DFS 枚举出来的条目同目录相邻，
-    // 缓存「上一个目录 + 该 token 是否命中」→ 检查次数从"文件数"降到"目录数"。
+/// 检索只读视图：堆索引（补丁/重建产物）和 mmap 主索引都实现它，打分逻辑共用一份。
+pub trait IdxView {
+    fn n(&self) -> usize;
+    fn live(&self, i: usize) -> bool;
+    fn name(&self, i: usize) -> &[u8];
+    fn name_lc(&self, i: usize) -> &[u8];
+    fn py_ini(&self, i: usize) -> &[u8];
+    fn py_full(&self, i: usize) -> &[u8];
+    fn mtime(&self, i: usize) -> u32;
+    fn size_kb(&self, i: usize) -> u32;
+    fn is_dir(&self, i: usize) -> bool;
+    fn dir_id(&self, i: usize) -> u32;
+    fn path_of(&self, i: usize) -> String;
+    fn ndirs(&self) -> usize;
+    fn dir_live(&self, d: usize) -> bool;
+    fn dir_lc(&self, d: usize) -> &[u8];
+    fn dir_path(&self, d: usize) -> &[u8];
+}
+
+impl IdxView for FileIdx {
+    fn n(&self) -> usize { self.len() }
+    fn live(&self, i: usize) -> bool { self.is_live(i) }
+    fn name(&self, i: usize) -> &[u8] { self.name_of(i) }
+    fn name_lc(&self, i: usize) -> &[u8] { self.name_lc_of(i) }
+    fn py_ini(&self, i: usize) -> &[u8] { self.py_ini_of(i) }
+    fn py_full(&self, i: usize) -> &[u8] { self.py_full_of(i) }
+    fn mtime(&self, i: usize) -> u32 { self.mtime[i] }
+    fn size_kb(&self, i: usize) -> u32 { self.size_kb[i] }
+    fn is_dir(&self, i: usize) -> bool { self.is_dir[i] & 1 != 0 }
+    fn dir_id(&self, i: usize) -> u32 { self.dir_id[i] }
+    fn path_of(&self, i: usize) -> String { FileIdx::path_of(self, i) }
+    fn ndirs(&self) -> usize { self.dirs.len() }
+    fn dir_live(&self, d: usize) -> bool { !self.dirs_lc[d].is_empty() }
+    fn dir_lc(&self, d: usize) -> &[u8] { self.dirs_lc[d].as_bytes() }
+    fn dir_path(&self, d: usize) -> &[u8] { self.dirs[d].as_bytes() }
+}
+
+fn search_entries<V: IdxView + ?Sized>(
+    v: &V,
+    toks: &[&[u8]],
+    ascii_flags: &[bool],
+    now: u32,
+    cap: usize,
+    hits: &mut Vec<FileHit>,
+) {
+    let start = hits.len();
     let mut dcache: Vec<(u32, bool)> = vec![(u32::MAX, false); toks.len()];
-    let ascii_flags: Vec<bool> = toks.iter().map(|t| t.iter().all(|b| b.is_ascii_alphanumeric())).collect();
-    let mut dircache: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
-    for i in 0..idx.len() {
-        if !idx.is_live(i) {
+    for i in 0..v.n() {
+        if !v.live(i) {
             continue;
         }
-        let name = idx.name_lc_of(i);
+        let name = v.name_lc(i);
         if name.is_empty() {
             continue;
         }
@@ -34500,28 +34655,26 @@ pub fn idx_search(idx: &FileIdx, query: &str, limit: usize, now: u32) -> Vec<Fil
                 Some(0) => score += 55,
                 Some(_) => score += 35,
                 None => {
-                    // 拼音：全拼前缀 > 首字母命中 > 全拼包含（汉字文件名），
-                    // 然后再退到目录命中（"桌面 周报" 这类）。
-                    let mut s = 0;
+                    let mut sp = 0;
                     if ascii_t {
-                        let full = idx.py_full_of(i);
-                        let ini = idx.py_ini_of(i);
+                        let full = v.py_full(i);
+                        let ini = v.py_ini(i);
                         if !full.is_empty() && full.starts_with(t) {
-                            s = 45;
+                            sp = 45;
                         } else if !ini.is_empty() && mem_find_lc(ini, t).is_some() {
-                            s = 30;
+                            sp = 30;
                         } else if !full.is_empty() && mem_find_lc(full, t).is_some() {
-                            s = 22;
+                            sp = 22;
                         }
                     }
-                    if s > 0 {
-                        score += s;
+                    if sp > 0 {
+                        score += sp;
                     } else {
-                        let d = idx.dir_id[i];
+                        let d = v.dir_id(i);
                         let ok_dir = if dcache[ti].0 == d {
                             dcache[ti].1
                         } else {
-                            let r = mem_find_lc(idx.dirs_lc[d as usize].as_bytes(), t).is_some();
+                            let r = mem_find_lc(v.dir_lc(d as usize), t).is_some();
                             dcache[ti] = (d, r);
                             r
                         };
@@ -34538,9 +34691,7 @@ pub fn idx_search(idx: &FileIdx, query: &str, limit: usize, now: u32) -> Vec<Fil
         if !all {
             continue;
         }
-        // 新鲜度：7 天 +18 / 30 天 +10 / 一年 +3。
-        // （原来 40/20/6 太猛：刚改过的无关文件会压过名字更准的文档。）
-        let age = now.saturating_sub(idx.mtime[i]);
+        let age = now.saturating_sub(v.mtime(i));
         score += if age < 7 * 86400 {
             18
         } else if age < 30 * 86400 {
@@ -34550,73 +34701,85 @@ pub fn idx_search(idx: &FileIdx, query: &str, limit: usize, now: u32) -> Vec<Fil
         } else {
             0
         };
-        // 文件夹本身降一档：多数时候找的是文件
-        if idx.is_dir[i] & 1 != 0 {
+        if v.is_dir(i) {
             score -= 10;
         }
         hits.push(FileHit {
             score,
-            path: idx.path_of(i),
-            name: String::from_utf8_lossy(idx.name_of(i)).to_string(),
-            mtime: idx.mtime[i],
-            size_kb: idx.size_kb[i],
-            is_dir: idx.is_dir[i] & 1 != 0,
+            path: v.path_of(i),
+            name: String::from_utf8_lossy(v.name(i)).to_string(),
+            mtime: v.mtime(i),
+            size_kb: v.size_kb(i),
+            is_dir: v.is_dir(i),
             snippet: None,
         });
-        if hits.len() >= cap {
+        if hits.len() - start >= cap {
             break;
         }
     }
-    // 目录本身也参与检索（Everything 也搜文件夹）：按叶子名匹配，多 token 可命中完整路径
-    if hits.len() < cap * 2 {
-        for d in 0..idx.dirs.len() {
-            let full_lc = &idx.dirs_lc[d];
-            if full_lc.is_empty() {
-                continue; // 墓碑目录
-            }
-            let leaf_lc = full_lc.rsplit('\\').next().unwrap_or(full_lc.as_str());
-            if leaf_lc.is_empty() {
-                continue;
-            }
-            let mut score = 0i32;
-            let mut all = true;
-            for t in toks.iter() {
-                match mem_find_lc(leaf_lc.as_bytes(), t) {
-                    Some(0) if leaf_lc.len() == t.len() => score += 80,
-                    Some(0) => score += 55,
-                    Some(_) => score += 35,
-                    None => {
-                        if mem_find_lc(full_lc.as_bytes(), t).is_some() {
-                            score += 8;
-                        } else {
-                            all = false;
-                            break;
-                        }
+}
+
+fn search_dirs<V: IdxView + ?Sized>(
+    v: &V,
+    toks: &[&[u8]],
+    budget: usize,
+    hits: &mut Vec<FileHit>,
+) {
+    let start = hits.len();
+    for d in 0..v.ndirs() {
+        if !v.dir_live(d) {
+            continue;
+        }
+        let full_lc = v.dir_lc(d);
+        if full_lc.is_empty() {
+            continue;
+        }
+        let leaf_lc = match full_lc.rsplit(|&b| b == b'\\').next() {
+            Some(x) => x,
+            None => full_lc,
+        };
+        if leaf_lc.is_empty() {
+            continue;
+        }
+        let mut score = 0i32;
+        let mut all = true;
+        for t in toks.iter() {
+            match mem_find_lc(leaf_lc, t) {
+                Some(0) if leaf_lc.len() == t.len() => score += 80,
+                Some(0) => score += 55,
+                Some(_) => score += 35,
+                None => {
+                    if mem_find_lc(full_lc, t).is_some() {
+                        score += 8;
+                    } else {
+                        all = false;
+                        break;
                     }
                 }
             }
-            if !all {
-                continue;
-            }
-            let full = &idx.dirs[d];
-            let leaf = full.rsplit('\\').next().unwrap_or(full.as_str()).to_string();
-            hits.push(FileHit {
-                score: score - 10, // 目录降一档，同分时文件优先
-                path: full.clone(),
-                name: leaf,
-                mtime: 0,
-                size_kb: 0,
-                is_dir: true,
-                snippet: None,
-            });
-            if hits.len() >= cap * 2 {
-                break;
-            }
+        }
+        if !all {
+            continue;
+        }
+        let full = String::from_utf8_lossy(v.dir_path(d)).to_string();
+        let leaf = full.rsplit('\\').next().unwrap_or(full.as_str()).to_string();
+        hits.push(FileHit {
+            score: score - 10,
+            path: full,
+            name: leaf,
+            mtime: 0,
+            size_kb: 0,
+            is_dir: true,
+            snippet: None,
+        });
+        if hits.len() - start >= budget {
+            break;
         }
     }
+}
+
+fn search_finish(hits: &mut Vec<FileHit>, limit: usize, now: u32) {
     hits.sort_by(|a, b| b.score.cmp(&a.score).then(b.mtime.cmp(&a.mtime)));
-    // 使用记录加权：只对前 160 个候选做（每次全量拼小写路径太贵），
-    // 打开过的文件 + 次数/最近加成，然后重排。
     search_usage_ensure();
     let top = hits.len().min(160);
     if let Ok(g) = SEARCH_USAGE.lock() {
@@ -34640,6 +34803,35 @@ pub fn idx_search(idx: &FileIdx, query: &str, limit: usize, now: u32) -> Vec<Fil
         }
     }
     hits.truncate(limit);
+}
+
+/// 对单个来源（堆或 mmap）跑一遍：文件名命中 + 目录命中
+pub fn search_one<V: IdxView + ?Sized>(
+    v: &V,
+    toks: &[&[u8]],
+    now: u32,
+    cap: usize,
+    hits: &mut Vec<FileHit>,
+) {
+    let ascii_flags: Vec<bool> = toks.iter().map(|t| t.iter().all(|b| b.is_ascii_alphanumeric())).collect();
+    search_entries(v, toks, &ascii_flags, now, cap, hits);
+    search_dirs(v, toks, cap * 2, hits);
+}
+
+/// 分词（空格）都命中：优先文件名，其次目录路径；命中位置/完整度给分，再叠 mtime 新鲜度。
+pub fn idx_search(idx: &FileIdx, query: &str, limit: usize, now: u32) -> Vec<FileHit> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let toks: Vec<&[u8]> = q.split_whitespace().map(|t| t.as_bytes()).collect();
+    if toks.is_empty() {
+        return Vec::new();
+    }
+    let cap = (limit.saturating_mul(8)).max(400);
+    let mut hits: Vec<FileHit> = Vec::new();
+    search_one(idx, &toks, now, cap, &mut hits);
+    search_finish(&mut hits, limit, now);
     hits
 }
 
@@ -35224,7 +35416,11 @@ fn idx_maybe_save_async() {
     }
     let now = unix_now() as u64;
     let last = IDX_LAST_SAVE.load(Ordering::Relaxed);
-    if now.saturating_sub(last) >= 180
+    let need = std::env::var("PIPIE_IDX_SAVE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(180);
+    if now.saturating_sub(last) >= need
         && IDX_LAST_SAVE.compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst).is_ok()
     {
         std::thread::spawn(|| {
