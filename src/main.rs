@@ -18756,6 +18756,11 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             }
             LRESULT(0)
         }
+        x if x == WM_APP + 90 => {
+            // 仅测试：当前设置页索引（0 外观 / 1 交互 / 2 应用 / 3 检索 / 4 关于）
+            let st = state_of(hwnd);
+            LRESULT(st.set_page as isize)
+        }
         WM_APP_SRINFO => {
             let st = state_of(hwnd);
             let v = match w.0 as u32 {
@@ -20588,6 +20593,8 @@ enum Ctl {
     Tip(u8),              // 1 常驻 2 监听 3 全屏放行 4 黑名单 5 白名单
     /// 「关于」页「检查更新」按钮
     UpdateCheck,
+    /// 「关于」页「手动下载」按钮（打开 Gitee 发布页，更新检查不通时的兜底）
+    ManualDownload,
     /// 「关于」页三行位置右侧的「↗」跳转按钮：0 程序目录 / 1 配置目录 / 2 日志目录
     OpenDir(u8),
     /// 应用页底部那张独立卡：「剪贴板」总开关（状态 = `st.cl_on`，见 `cl_set_on`）
@@ -22685,6 +22692,12 @@ fn s_update_btn_rect() -> RECT {
     RECT { left: S_X0, top, right: S_X0 + 168, bottom: top + ACT_CHIPS_H }
 }
 
+/// 「手动下载」：永远可点，打开 Gitee 发布页（老版本/网络异常时的兜底）
+fn s_manual_btn_rect() -> RECT {
+    let u = s_update_btn_rect();
+    RECT { left: u.right + 10, top: u.top, right: u.right + 10 + 118, bottom: u.bottom }
+}
+
 /// 关于页「位置」段标题的顶边
 fn about_loc_label_y(st: &State) -> i32 {
     // 下载中在按钮下方多出「进度条 + 阶段文案」一块
@@ -22776,6 +22789,11 @@ unsafe fn s_paint_adv(st: &mut State, dc: HDC, pal: &Pal) {
     };
     g_rrect(dc, ub, 10, ufill, Some(pal.edge), 2);
     g_text(dc, &ulabel, ub, pal.ink, st.sf_small, true);
+    // 手动下载：Gitee 发布页（不依赖 GitHub / 更新检查是否成功）
+    let mb = s_manual_btn_rect();
+    let mhv = hov(st, Ctl::ManualDownload) > 0.01;
+    g_rrect(dc, mb, 10, mixc(pal.paper, pal.ink, if mhv { 0.12 } else { 0.05 }), Some(pal.edge), 2);
+    g_text(dc, "手动下载", mb, pal.ink, st.sf_small, true);
 
     // 下载中：**只有真正开始下载/校验才画进度条**（查找源阶段只出文字）
     if st.update_st == 6 {
@@ -23059,10 +23077,13 @@ fn s_hit(st: &State, x: i32, y: i32) -> Ctl {
                 };
             }
         }
-        3 => {
+        4 => {
             // 关于页：「检查更新」按钮 + 三行位置的「↗」跳转
             if in_rect(s_update_btn_rect(), x, y) {
                 return Ctl::UpdateCheck;
+            }
+            if in_rect(s_manual_btn_rect(), x, y) {
+                return Ctl::ManualDownload;
             }
             for i in 0..3usize {
                 if in_rect(about_loc_btn(st, i), x, y) {
@@ -23603,6 +23624,21 @@ unsafe fn s_click(st: &mut State, hwnd: HWND, x: i32, y: i32) {
             st.onb_edit = false;
             st.onb_scroll = false;
             unsafe { save_settings(st) };
+        }
+        Ctl::ManualDownload => {
+            unsafe {
+                use windows::Win32::UI::Shell::ShellExecuteW;
+                let op = wide("open");
+                let url = wide("https://gitee.com/yangshengzhe/pipie-releases");
+                let _ = ShellExecuteW(
+                    hwnd,
+                    PCWSTR(op.as_ptr()),
+                    PCWSTR(url.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                );
+            }
         }
         Ctl::UpdateCheck => match st.update_st {
             3 => start_download(st),  // 发现新版 → 下载+校验
@@ -25608,7 +25644,7 @@ fn check_gitee_update() -> UpdateOutcome {
     }
 }
 
-fn check_update_sync() -> UpdateOutcome {
+fn check_github_update() -> UpdateOutcome {
     // 诊断：强制走备用源（不联网 GitHub），用于验证 Gitee 仓
     if std::env::var_os("PIPIE_UPDATE_FORCE_GITEE").is_some() {
         return check_gitee_update();
@@ -25649,17 +25685,26 @@ fn check_update_sync() -> UpdateOutcome {
         }
         Err(e) => primary_err = Some(e),
     }
-    // 只在默认 GitHub 源失败时回退；测试用 PIPIE_UPDATE_URL 指向别处时不串源
-    if api == UPDATE_API {
-        match check_gitee_update() {
-            UpdateOutcome::Failed(e) => UpdateOutcome::Failed(format!(
-                "{}；Gitee：{e}",
-                primary_err.unwrap_or_else(|| "主源失败".into())
-            )),
+    UpdateOutcome::Failed(primary_err.unwrap_or_else(|| "检查失败".into()))
+}
+
+/// 更新检查：**Gitee 优先**（国内更稳），失败再 GitHub；测试可强制单源。
+fn check_update_sync() -> UpdateOutcome {
+    if std::env::var_os("PIPIE_UPDATE_FORCE_GITEE").is_some() {
+        return check_gitee_update();
+    }
+    // 测试用 PIPIE_UPDATE_URL 指向别处时只走 GitHub 逻辑（不串源）
+    if std::env::var_os("PIPIE_UPDATE_URL").is_some() {
+        return check_github_update();
+    }
+    match check_gitee_update() {
+        UpdateOutcome::Failed(e1) => match check_github_update() {
+            UpdateOutcome::Failed(e2) => {
+                UpdateOutcome::Failed(format!("Gitee：{e1}；GitHub：{e2}"))
+            }
             ok => ok,
-        }
-    } else {
-        UpdateOutcome::Failed(primary_err.unwrap_or_else(|| "检查失败".into()))
+        },
+        ok => ok,
     }
 }
 
@@ -32706,7 +32751,7 @@ unsafe fn open_about_for_update(st: &mut State) {
     if MENU_OPEN.load(Ordering::Relaxed) {
         close_menu_now(st);
     }
-    st.set_page = 3;
+    st.set_page = 4;
     st.set_page_a = 1.0;
     let sh = SET_HWND.load(Ordering::Relaxed);
     if sh != 0 && IsWindowVisible(HWND(sh as *mut c_void)).as_bool() {
@@ -32714,7 +32759,7 @@ unsafe fn open_about_for_update(st: &mut State) {
     } else {
         open_settings(st);
         // 首启引导可能抢页面 —— 再强制一次「关于」
-        st.set_page = 3;
+        st.set_page = 4;
         st.set_page_a = 1.0;
         setup_present(st);
     }
