@@ -5106,7 +5106,7 @@ fn upd_open_modal(st: &mut State) {
 /// 更新条；之后再呼出不再出现，下次有新版本 / 跨天重新计数。
 /// 更新弹窗**不再自动弹出** —— 点更新条才展开。
 unsafe fn upd_refresh_pill(st: &mut State) {
-    if !upd_offer(st) || !matches!(st.update_st, 3 | 4) {
+    if !upd_offer(st) || !matches!(st.update_st, 3 | 4 | 5) {
         st.upd_pill_vis = false;
         return;
     }
@@ -23629,7 +23629,7 @@ unsafe fn s_click(st: &mut State, hwnd: HWND, x: i32, y: i32) {
             unsafe {
                 use windows::Win32::UI::Shell::ShellExecuteW;
                 let op = wide("open");
-                let url = wide("https://gitee.com/yangshengzhe/pipie-releases");
+                let url = wide("https://github.com/lifeFxxker/pipie/releases");
                 let _ = ShellExecuteW(
                     hwnd,
                     PCWSTR(op.as_ptr()),
