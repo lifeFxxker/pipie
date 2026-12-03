@@ -5011,8 +5011,18 @@ unsafe fn glass_disc(st: &State, buf: &mut [u8], r: f32, dark: bool) {
 
 /// 更新说明拆成前两行（去 Markdown 记号；没有就兜底）
 fn upd_note_lines(st: &State) -> Vec<String> {
-    let mut v: Vec<String> = st
-        .update_notes
+    let mut v = upd_note_clean(st);
+    v.truncate(2);
+    if v.is_empty() {
+        v.push("修复已知问题，体验更稳定".to_string());
+        v.push("重启后自动使用新版本".to_string());
+    }
+    v
+}
+
+/// 更新说明全部行（去 Markdown 记号、滤掉 Full Changelog 链接行），供 tooltip 看全文。
+fn upd_note_clean(st: &State) -> Vec<String> {
+    st.update_notes
         .lines()
         .map(|l| {
             l.trim()
@@ -5021,13 +5031,7 @@ fn upd_note_lines(st: &State) -> Vec<String> {
                 .to_string()
         })
         .filter(|l| !l.is_empty() && !l.starts_with("Full Changelog"))
-        .take(2)
-        .collect();
-    if v.is_empty() {
-        v.push("修复已知问题，体验更稳定".to_string());
-        v.push("重启后自动使用新版本".to_string());
-    }
-    v
+        .collect()
 }
 
 fn upd_offer(st: &State) -> bool {
@@ -20601,6 +20605,8 @@ enum Ctl {
     UpdateCheck,
     /// 「关于」页「手动下载」按钮（打开 Gitee 发布页，更新检查不通时的兜底）
     ManualDownload,
+    /// 「关于」页更新说明整行：hover 出 tooltip 看完整 release notes
+    AboutNotes,
     /// 「关于」页三行位置右侧的「↗」跳转按钮：0 程序目录 / 1 配置目录 / 2 日志目录
     OpenDir(u8),
     /// 应用页底部那张独立卡：「剪贴板」总开关（状态 = `st.cl_on`，见 `cl_set_on`）
@@ -20922,7 +20928,7 @@ fn tip_lines(id: u8) -> &'static [&'static str] {
 
 /// 「?」tooltip 的落点：`(左上角 x, 左上角 y, 是否向上翻)`。
 /// 应用页底部那张卡的下方已经没有空间（会压住「+ 添加应用…」），所以往上翻。
-fn tip_anchor(id: u8) -> (i32, i32, bool) {
+fn tip_anchor(st: &State, id: u8) -> (i32, i32, bool) {
     match id {
         1..=3 => {
             let r = act_tip_rect(id as usize - 1);
@@ -20963,6 +20969,11 @@ fn tip_anchor(id: u8) -> (i32, i32, bool) {
         12 => {
             let r = sr_tip_rect();
             (r.left, r.top - 6, true)
+        }
+        13 => {
+            // 关于页更新说明：气泡贴在说明整行下方，宽文案也能整块看到
+            let r = about_notes_rect(st);
+            (r.left, r.bottom + 4, false)
         }
         _ => (0, 0, false),
     }
@@ -22057,9 +22068,13 @@ unsafe fn settings_draw(st: &mut State, dc: HDC) {
 
     // ── 「?」的 tooltip 画在最后（要盖在内容上面）──
     if st.tip != 0 {
-        let lines = tip_lines(st.tip);
+        // id=13 = 关于页更新说明：文案是运行时从 release notes 读的，不能用静态 tip_lines。
+        // 其余「?」仍是编译期静态文案。
+        let dyn_note = if st.tip == 13 { upd_note_clean(st) } else { Vec::new() };
+        let dyn_refs: Vec<&str> = dyn_note.iter().map(|s| s.as_str()).collect();
+        let lines: &[&str] = if st.tip == 13 { &dyn_refs } else { tip_lines(st.tip) };
         if !lines.is_empty() {
-            let (ax, ay, up) = tip_anchor(st.tip);
+            let (ax, ay, up) = tip_anchor(st, st.tip);
             // ⚠️ 宽度**按文案量出来**，别写死 —— 写死 384 会拖出一条超宽的条
             //    （用户 2026-10-11：「明显展示的 tooltip 过宽了」）。
             //    这是 12px 字体（`sf_small`）：中文≈12px、西文≈6.5px，左右各留 12 padding。
@@ -22704,11 +22719,26 @@ fn s_manual_btn_rect() -> RECT {
     RECT { left: u.right + 10, top: u.top, right: u.right + 10 + 118, bottom: u.bottom }
 }
 
-/// 关于页「位置」段标题的顶边
+/// 下载中在按钮下方多出的「进度条 + 阶段文案」占高。
+fn about_dl_h(st: &State) -> i32 {
+    if st.update_st == 6 { 28 } else { 0 }
+}
+
+/// 更新说明文字区矩形（绘制与 hover 命中共用）。
+/// 只在有新版/下载中/已完成时有内容；「已最新」高度为 0，不占地方。
+/// 横向用满内容区 S_X0~S_X1（556px，旧版挤在右侧 226px 会截断）。
+fn about_notes_rect(st: &State) -> RECT {
+    let top = s_update_btn_rect().bottom + 12 + about_dl_h(st);
+    let n = if matches!(st.update_st, 3 | 5 | 6) { upd_note_lines(st).len() } else { 0 };
+    RECT { left: S_X0, top, right: S_X1, bottom: top + n as i32 * 19 + 6 }
+}
+
+/// 关于页「位置」段标题的顶边：给下载进度条 + 更新说明整行让位。
 fn about_loc_label_y(st: &State) -> i32 {
-    // 下载中在按钮下方多出「进度条 + 阶段文案」一块
-    let extra = if st.update_st == 6 { 28 } else { 0 };
-    s_update_btn_rect().bottom + ACT_GAP + 12 + extra
+    let nr = about_notes_rect(st);
+    let mine = nr.bottom + 12;                 // 说明区下方留白
+    let plain = s_update_btn_rect().bottom + ACT_GAP + 12 + about_dl_h(st); // 老布局
+    plain.max(mine)
 }
 
 /// 关于页三行位置（程序 / 配置 / 日志）的行矩形
@@ -22831,16 +22861,24 @@ unsafe fn s_paint_adv(st: &mut State, dc: HDC, pal: &Pal) {
             mixc(pal.paper, pal.ink, 0.6), st.sf_small, false);
     }
 
-    // 右侧：更新说明（1~2 句），有新版本/下载中/已完成都展示
+    // 更新说明：按钮下方整行（旧版挤在右侧 226px → DT_END_ELLIPSIS 截断），
+    // 只在有新版/下载中/已完成时画；已最新态保持留白。末尾「?」hover 看完整说明。
     if matches!(st.update_st, 3 | 5 | 6) {
-        let nx = S_X0 + 330;
+        let nr = about_notes_rect(st);
+        let hv = hov(st, Ctl::AboutNotes);
+        if hv > 0.01 {
+            g_rrect(dc, nr, 10, mixc(pal.paper, pal.ink, 0.05 * hv), None, 0);
+        }
         for (i, t) in upd_note_lines(st).iter().enumerate() {
             let line = format!("· {t}");
-            let top = ub.top + 2 + i as i32 * 18;
+            let top = nr.top + i as i32 * 19;
             g_text(dc, &line,
-                RECT { left: nx, top, right: S_X1, bottom: top + 20 },
+                RECT { left: nr.left + 4, top, right: nr.right - 26, bottom: top + 19 },
                 mixc(pal.paper, pal.ink, 0.55), st.sf_small, false);
         }
+        draw_tip_icon(st, dc, pal,
+            RECT { left: nr.right - 20, top: nr.top + 1, right: nr.right, bottom: nr.top + 21 },
+            13);
     }
 
     // ── 位置：程序 / 配置 / 日志（行尾「↗」直接打开所在目录）──
@@ -23084,18 +23122,21 @@ fn s_hit(st: &State, x: i32, y: i32) -> Ctl {
             }
         }
         4 => {
-            // 关于页：「检查更新」按钮 + 三行位置的「↗」跳转
-            if in_rect(s_update_btn_rect(), x, y) {
-                return Ctl::UpdateCheck;
+        // 关于页：「检查更新」按钮 + 更新说明（hover 看全文）+ 三行位置的「↗」跳转
+        if in_rect(s_update_btn_rect(), x, y) {
+            return Ctl::UpdateCheck;
+        }
+        if in_rect(s_manual_btn_rect(), x, y) {
+            return Ctl::ManualDownload;
+        }
+        if matches!(st.update_st, 3 | 5 | 6) && in_rect(about_notes_rect(st), x, y) {
+            return Ctl::AboutNotes;
+        }
+        for i in 0..3usize {
+            if in_rect(about_loc_btn(st, i), x, y) {
+                return Ctl::OpenDir(i as u8);
             }
-            if in_rect(s_manual_btn_rect(), x, y) {
-                return Ctl::ManualDownload;
-            }
-            for i in 0..3usize {
-                if in_rect(about_loc_btn(st, i), x, y) {
-                    return Ctl::OpenDir(i as u8);
-                }
-            }
+        }
         }
         _ => {}
     }
@@ -23653,7 +23694,7 @@ unsafe fn s_click(st: &mut State, hwnd: HWND, x: i32, y: i32) {
             _ => start_update_check(st, true),
         },
         Ctl::OpenDir(i) => open_in_explorer(&about_loc_dir(i as usize)),
-        Ctl::Tip(_) => {} // 「?」只用于悬停出 tooltip，点了不做事
+        Ctl::AboutNotes | Ctl::Tip(_) => {} // 更新说明/「?」只用于悬停出 tooltip，点了不做事
         Ctl::ClipOn => {
             // 总开关：关 = 不记录 + 轮盘上摘掉那条图标（全在 `cl_set_on` 里）
             unsafe { cl_set_on(st, !st.cl_on) };
@@ -24959,10 +25000,19 @@ unsafe fn settings_dump(dir: &str, st: &mut State) {
         .chain([(0usize, 9u8, -1)])
         // 交互页的 4 个引导步骤也出图（离屏没法点按钮，直接置位核对）
         .chain([(1usize, 0u8, 0i32), (1, 0, 1), (1, 0, 2), (1, 0, 3)])
+        // 关于页更新说明：模拟「有新版」+ hover 气泡，核对整行布局与全文气泡
+        .chain([(4usize, 13u8, -1i32)])
     {
         st.set_page = page;
         st.tip = tip;
         st.guide_step = guide;
+        // 关于页出图要带更新说明内容（离屏跑不到网络检查，直接置位）；
+        // 只有 tip=13 那组置位，普通 page=4（setup_4）保持「已最新」空态，正好对比。
+        if page == 4 && tip == 13 {
+            st.update_st = 3;
+            st.update_latest = "9.9.9".into();
+            st.update_notes = "修复检索卡失焦后不即时收起的问题，点别处立即关闭\n低配机降级为纸面轮盘后不再逐像素玻璃采样，卡顿明显改善\n检索窗口偶发弹不出时会记录跳过原因便于排查".into();
+        }
         st.set_hover = Ctl::None;
         st.set_scroll = 0;
         st.set_expanded = if page == 2 { 0 } else { usize::MAX };

@@ -44,6 +44,9 @@ jobs:
       - name: Verify release artifacts
         run: python tools/verify_release.py
 
+      # body 用仓库里的 RELEASE_NOTES.md —— 不能再用 generate_release_notes：
+      # 它只产出一行「**Full Changelog**: …」链接，客户端 upd_note_lines 会滤掉，
+      # 更新说明就退化成「修复已知问题」的空话（用户 2026-12-03 报）。
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
@@ -52,4 +55,4 @@ jobs:
             dist/pipie-v*-win64.zip
             dist/SHA256SUMS
           fail_on_unmatched_files: true
-          generate_release_notes: true
+          body_path: RELEASE_NOTES.md
