@@ -14981,9 +14981,16 @@ unsafe fn flat_arc(buf: &mut [u8], r: f32, a1: f32, a2: f32, hw: f32,
 }
 
 
-/// 玻璃参数：关着、或快照还没抓好 → `None`（走纸面）。
+/// 玻璃参数：关着、已判定抓屏不可用、低配降级、或快照还没抓好 → `None`（走纸面）。
+/// ⚠️ LOWPERF / capture_dead 必须在这里拦住：降级虽然把盘面切成纸面，
+/// 但外环胶囊仍会调本函数拿 glass_bg；不拦就继续每像素跨 3.6MB 做两次随机采样
+/// ——公司机 draw 几百 ms 的残留大头就在这（2026-12-03 日志诊断）。
 fn glass_arg<'a>(st: &'a State, disc: f32) -> Option<(&'a [u8], bool, f32)> {
-    if !st.glass || st.glass_bg.len() < (canvas() * canvas() * 4) as usize * 2 {
+    if !st.glass
+        || capture_dead()
+        || LOWPERF.load(Ordering::Relaxed)
+        || st.glass_bg.len() < (canvas() * canvas() * 4) as usize * 2
+    {
         None
     } else {
         Some((st.glass_bg.as_slice(), st.glass_liquid, disc))
@@ -18539,7 +18546,14 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             let st = state_of(hwnd);
             let buf = ONESHOT_SNAP.lock().ok().and_then(|mut g| g.take());
             if let Some(buf) = buf {
-                if MENU_OPEN.load(Ordering::Relaxed) && !st.hiding && st.glass {
+                // 降级 / 抓屏已死时别再补玻璃底：一是 glass_arg 已强制走纸面用不上，
+                // 二是 set_glass_bg + frame() 会白重画一整帧（公司机一帧几百 ms）。
+                if MENU_OPEN.load(Ordering::Relaxed)
+                    && !st.hiding
+                    && st.glass
+                    && !capture_dead()
+                    && !LOWPERF.load(Ordering::Relaxed)
+                {
                     set_glass_bg(st, buf);
                     frame(st, 255);
                 }
@@ -18825,16 +18839,8 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     .parse::<f32>()
                     .map(|v| (v * 100.0) as usize)
                     .unwrap_or(0),
-                43 => SR_IDX
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.as_ref().map(|i| i.dead))
-                    .unwrap_or(0),
-                44 => SR_IDX
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.as_ref().map(|i| i.live_len()))
-                    .unwrap_or(0),
+                43 => store_dead_count(),
+                44 => store_live_count(),
                 26..=29 => {
                     // 筛选面板 rect（左/上/右/下）
                     let (panel, _) = unsafe { sr_filter_panel_rects(st.c_lo_dc, st) };
@@ -23672,11 +23678,8 @@ unsafe fn s_click(st: &mut State, hwnd: HWND, x: i32, y: i32) {
                 SR_SCANNED.store(0, Ordering::SeqCst);
                 std::thread::spawn(|| {
                     let (fresh, _st) = unsafe { idx_build_all() };
-                    let _ = idx_save(&fresh);
-                    *SR_IDX.lock().unwrap_or_else(|e| e.into_inner()) = Some(fresh);
-                    SR_LOADED.store(true, Ordering::SeqCst);
+                    store_install_heap(fresh);
                     SR_BUILDING.store(false, Ordering::SeqCst);
-                    SR_READY.store(true, Ordering::SeqCst);
                     body_build_all(None);
                     unsafe { post(WM_APP_IDXSYNCED, 0, 0); }
                 });
@@ -33053,6 +33056,35 @@ impl FileIdx {
         self.size_kb.push(size_kb.min(u32::MAX - 1));
         self.is_dir.push(is_dir as u8);
     }
+    /// 直接追加一条已算好的条目（合并 mmap/overlay 两源、不重算小写/拼音）
+    fn push_raw(
+        &mut self,
+        name: &[u8],
+        lc: &[u8],
+        ini: &[u8],
+        full: &[u8],
+        dir_id: u32,
+        mtime: u32,
+        size_kb: u32,
+        is_dir: bool,
+    ) {
+        self.name_off.push(self.names.len() as u32);
+        self.name_len.push(name.len().min(u16::MAX as usize) as u16);
+        self.names.extend_from_slice(name);
+        self.name_lc_off.push(self.names_lc.len() as u32);
+        self.name_lc_len.push(lc.len().min(u16::MAX as usize) as u16);
+        self.names_lc.extend_from_slice(lc);
+        self.ini_off.push(self.py_ini.len() as u32);
+        self.ini_len.push(ini.len().min(u16::MAX as usize) as u16);
+        self.py_ini.extend_from_slice(ini);
+        self.full_off.push(self.py_full.len() as u32);
+        self.full_len.push(full.len().min(u16::MAX as usize) as u16);
+        self.py_full.extend_from_slice(full);
+        self.dir_id.push(dir_id);
+        self.mtime.push(mtime);
+        self.size_kb.push(size_kb);
+        self.is_dir.push(is_dir as u8);
+    }
     fn push_py(&mut self, name: &str) {
         let (ini, full) = search_pinyin_keys(name);
         let il = ini.len().min(u16::MAX as usize);
@@ -33393,6 +33425,424 @@ pub fn idx_save(idx: &FileIdx) -> std::io::Result<()> {
     }
     std::fs::rename(&tmp, &path)
 }
+
+// ───────────────────── mmap 主索引（只读）+ 内存增量层 ─────────────────────
+//
+// 主索引文件 v4 是「段对齐 + 节表」布局：mmap 后按节表直接切成切片读，
+// 打开检索不做 90MB 堆解析；运行期变更进内存 overlay（FileIdx）+ 主索引墓碑位图，
+// 落盘时两源合并回 v4 再重映射。
+
+pub struct MappedIdx {
+    file: windows::Win32::Foundation::HANDLE,
+    map: windows::Win32::Foundation::HANDLE,
+    view: windows::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS,
+    len: usize,
+    pub n: usize,
+    pub ndirs: usize,
+    pub built: u64,
+    offs: [usize; V4_SECS],
+}
+unsafe impl Send for MappedIdx {}
+unsafe impl Sync for MappedIdx {}
+
+impl Drop for MappedIdx {
+    fn drop(&mut self) {
+        unsafe {
+            use windows::Win32::Foundation::CloseHandle;
+            use windows::Win32::System::Memory::UnmapViewOfFile;
+            let _ = UnmapViewOfFile(self.view);
+            let _ = CloseHandle(self.map);
+            let _ = CloseHandle(self.file);
+        }
+    }
+}
+
+impl MappedIdx {
+    pub fn open() -> Option<MappedIdx> {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::Storage::FileSystem::{
+            CreateFileW, GetFileSizeEx, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        };
+        use windows::Win32::System::Memory::{
+            CreateFileMappingW, MapViewOfFile, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READONLY,
+        };
+        let w = wide(&idx_path());
+        let file = unsafe {
+            CreateFileW(
+                PCWSTR(w.as_ptr()),
+                FILE_GENERIC_READ.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+            .ok()?
+        };
+        let mut sz = 0i64;
+        if unsafe { GetFileSizeEx(file, &mut sz) }.is_err() || sz < V4_HEADER as i64 {
+            unsafe { let _ = CloseHandle(file); }
+            return None;
+        }
+        let map = unsafe { CreateFileMappingW(file, None, PAGE_READONLY, 0, 0, PCWSTR::null()) }.ok()?;
+        let view = unsafe { MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0) };
+        if view.Value.is_null() {
+            unsafe { let _ = CloseHandle(map); let _ = CloseHandle(file); }
+            return None;
+        }
+        let ptr = view.Value as *const u8;
+        let len = sz as usize;
+        let b = unsafe { std::slice::from_raw_parts(ptr, 64.min(len)) };
+        if &b[0..8] != IDX_MAGIC4 {
+            unsafe { let _ = windows::Win32::System::Memory::UnmapViewOfFile(view); let _ = CloseHandle(map); let _ = CloseHandle(file); }
+            return None;
+        }
+        let g32 = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) as usize;
+        let g64 = |o: usize| u64::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7]]);
+        let hdr = unsafe { std::slice::from_raw_parts(ptr, V4_HEADER) };
+        let h32 = |o: usize| u32::from_le_bytes([hdr[o], hdr[o + 1], hdr[o + 2], hdr[o + 3]]) as usize;
+        let h64 = |o: usize| u64::from_le_bytes([hdr[o], hdr[o + 1], hdr[o + 2], hdr[o + 3], hdr[o + 4], hdr[o + 5], hdr[o + 6], hdr[o + 7]]);
+        let ndirs = h32(8);
+        let n = h32(12);
+        let built = h64(16);
+        let mut offs = [0usize; V4_SECS];
+        for i in 0..V4_SECS {
+            offs[i] = h64(40 + i * 8) as usize;
+            if offs[i] > len {
+                unsafe { let _ = windows::Win32::System::Memory::UnmapViewOfFile(view); let _ = CloseHandle(map); let _ = CloseHandle(file); }
+                return None;
+            }
+        }
+        let _ = (g32, g64);
+        Some(MappedIdx { file, map, view, len, n, ndirs, built, offs })
+    }
+    fn bytes(&self, sec: usize, n: usize) -> &[u8] {
+        unsafe { std::slice::from_raw_parts((self.view.Value as *const u8).add(self.offs[sec]), n) }
+    }
+    fn u32s(&self, sec: usize, n: usize) -> &[u32] {
+        unsafe { std::slice::from_raw_parts((self.view.Value as *const u8).add(self.offs[sec]) as *const u32, n) }
+    }
+    fn u16s(&self, sec: usize, n: usize) -> &[u16] {
+        unsafe { std::slice::from_raw_parts((self.view.Value as *const u8).add(self.offs[sec]) as *const u16, n) }
+    }
+    fn name(&self, i: usize) -> &[u8] {
+        let off = self.u32s(10, self.n)[i] as usize;
+        let l = self.u16s(11, self.n)[i] as usize;
+        &self.bytes(6, self.len.saturating_sub(self.offs[6]))[off..off + l]
+    }
+    fn name_lc(&self, i: usize) -> &[u8] {
+        let off = self.u32s(12, self.n)[i] as usize;
+        let l = self.u16s(13, self.n)[i] as usize;
+        &self.bytes(7, self.len.saturating_sub(self.offs[7]))[off..off + l]
+    }
+    fn py_ini(&self, i: usize) -> &[u8] {
+        let off = self.u32s(14, self.n)[i] as usize;
+        let l = self.u16s(15, self.n)[i] as usize;
+        &self.bytes(8, self.len.saturating_sub(self.offs[8]))[off..off + l]
+    }
+    fn py_full(&self, i: usize) -> &[u8] {
+        let off = self.u32s(16, self.n)[i] as usize;
+        let l = self.u16s(17, self.n)[i] as usize;
+        &self.bytes(9, self.len.saturating_sub(self.offs[9]))[off..off + l]
+    }
+    fn mtime(&self, i: usize) -> u32 { self.u32s(19, self.n)[i] }
+    fn size_kb(&self, i: usize) -> u32 { self.u32s(20, self.n)[i] }
+    fn is_dir(&self, i: usize) -> bool { self.bytes(21, self.n)[i] & 1 != 0 }
+    fn dir_id(&self, i: usize) -> u32 { self.u32s(18, self.n)[i] }
+    fn dir(&self, d: usize) -> &[u8] {
+        let off = self.u32s(0, self.ndirs)[d] as usize;
+        let l = self.u16s(1, self.ndirs)[d] as usize;
+        &self.bytes(2, self.len.saturating_sub(self.offs[2]))[off..off + l]
+    }
+    fn dir_lc(&self, d: usize) -> &[u8] {
+        let off = self.u32s(3, self.ndirs)[d] as usize;
+        let l = self.u16s(4, self.ndirs)[d] as usize;
+        &self.bytes(5, self.len.saturating_sub(self.offs[5]))[off..off + l]
+    }
+    fn path_of(&self, i: usize) -> String {
+        let d = self.dir(self.dir_id(i) as usize);
+        let n = self.name(i);
+        let mut v = Vec::with_capacity(d.len() + n.len() + 1);
+        v.extend_from_slice(d);
+        if !d.ends_with(b"\\") {
+            v.push(b'\\');
+        }
+        v.extend_from_slice(n);
+        String::from_utf8_lossy(&v).to_string()
+    }
+}
+
+pub struct BaseState {
+    pub m: MappedIdx,
+    pub dead: Vec<u64>,
+    pub ddead: Vec<u64>,
+    pub dead_n: usize,
+}
+
+impl BaseState {
+    pub fn new(m: MappedIdx) -> BaseState {
+        let de = vec![0u64; (m.n + 63) / 64];
+        let dd = vec![0u64; (m.ndirs + 63) / 64];
+        BaseState { m, dead: de, ddead: dd, dead_n: 0 }
+    }
+    fn mark_dir_dead(&mut self, lows: &[String]) {
+        for d in 0..self.m.ndirs {
+            if self.ddead[d >> 6] & (1 << (d & 63)) != 0 {
+                continue;
+            }
+            let dl = self.m.dir_lc(d);
+            let under = lows.iter().any(|p| {
+                let pb = p.as_bytes();
+                dl == pb || (dl.starts_with(pb) && dl.get(pb.len()) == Some(&b'\\'))
+            });
+            if under {
+                self.ddead[d >> 6] |= 1 << (d & 63);
+            }
+        }
+        for i in 0..self.m.n {
+            if self.dead[i >> 6] & (1 << (i & 63)) != 0 {
+                continue;
+            }
+            let d = self.m.dir_id(i) as usize;
+            if self.ddead[d >> 6] & (1 << (d & 63)) != 0 {
+                self.dead[i >> 6] |= 1 << (i & 63);
+                self.dead_n += 1;
+            }
+        }
+    }
+    fn live(&self, i: usize) -> bool { self.dead[i >> 6] & (1 << (i & 63)) == 0 }
+    fn live_n(&self) -> usize { self.m.n.saturating_sub(self.dead_n) }
+}
+
+pub struct BaseView<'a> {
+    pub b: &'a BaseState,
+}
+
+impl<'a> IdxView for BaseView<'a> {
+    fn n(&self) -> usize { self.b.m.n }
+    fn live(&self, i: usize) -> bool { self.b.live(i) }
+    fn name(&self, i: usize) -> &[u8] { self.b.m.name(i) }
+    fn name_lc(&self, i: usize) -> &[u8] { self.b.m.name_lc(i) }
+    fn py_ini(&self, i: usize) -> &[u8] { self.b.m.py_ini(i) }
+    fn py_full(&self, i: usize) -> &[u8] { self.b.m.py_full(i) }
+    fn mtime(&self, i: usize) -> u32 { self.b.m.mtime(i) }
+    fn size_kb(&self, i: usize) -> u32 { self.b.m.size_kb(i) }
+    fn is_dir(&self, i: usize) -> bool { self.b.m.is_dir(i) }
+    fn dir_id(&self, i: usize) -> u32 { self.b.m.dir_id(i) }
+    fn path_of(&self, i: usize) -> String { self.b.m.path_of(i) }
+    fn ndirs(&self) -> usize { self.b.m.ndirs }
+    fn dir_live(&self, d: usize) -> bool { self.b.ddead[d >> 6] & (1 << (d & 63)) == 0 }
+    fn dir_lc(&self, d: usize) -> &[u8] { self.b.m.dir_lc(d) }
+    fn dir_path(&self, d: usize) -> &[u8] { self.b.m.dir(d) }
+}
+
+static SR_BASE: std::sync::Mutex<Option<BaseState>> = std::sync::Mutex::new(None);
+
+/// 把一个视图（mmap 主索引或内存 overlay）活着的内容追加到 dst
+fn push_view_into<V: IdxView + ?Sized>(dst: &mut FileIdx, v: &V) {
+    let mut remap = vec![u32::MAX; v.ndirs()];
+    for d in 0..v.ndirs() {
+        if !v.dir_live(d) {
+            continue;
+        }
+        remap[d] = dst.dirs.len() as u32;
+        dst.dirs.push(String::from_utf8_lossy(v.dir_path(d)).to_string());
+        dst.dirs_lc.push(String::from_utf8_lossy(v.dir_lc(d)).to_string());
+    }
+    for i in 0..v.n() {
+        if !v.live(i) {
+            continue;
+        }
+        let did = remap[v.dir_id(i) as usize];
+        if did == u32::MAX {
+            continue;
+        }
+        dst.push_raw(
+            v.name(i), v.name_lc(i), v.py_ini(i), v.py_full(i),
+            did, v.mtime(i), v.size_kb(i), v.is_dir(i),
+        );
+    }
+}
+
+/// 双源检索：mmap 主索引 + 内存 overlay
+pub fn idx_search_store(query: &str, limit: usize, now: u32) -> Vec<FileHit> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let toks: Vec<&[u8]> = q.split_whitespace().map(|t| t.as_bytes()).collect();
+    if toks.is_empty() {
+        return Vec::new();
+    }
+    let cap = (limit.saturating_mul(8)).max(400);
+    let mut hits: Vec<FileHit> = Vec::new();
+    {
+        let gb = SR_BASE.lock().unwrap_or_else(|e| e.into_inner());
+        let gi = SR_IDX.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(b) = gb.as_ref() {
+            search_one(&BaseView { b }, &toks, now, cap, &mut hits);
+        }
+        if let Some(o) = gi.as_ref() {
+            search_one(o, &toks, now, cap, &mut hits);
+        }
+    }
+    search_finish(&mut hits, limit, now);
+    hits
+}
+
+fn body_candidates_from<V: IdxView + ?Sized>(v: &V, lows: Option<&[String]>, out: &mut Vec<(String, u32)>) {
+    for i in 0..v.n() {
+        if !v.live(i) {
+            continue;
+        }
+        if let Some(ls) = lows {
+            let d = v.dir_lc(v.dir_id(i) as usize);
+            let ok = ls.iter().any(|p| {
+                let pb = p.as_bytes();
+                d == pb || (d.starts_with(pb) && d.get(pb.len()) == Some(&b'\\'))
+            });
+            if !ok {
+                continue;
+            }
+        }
+        let path = v.path_of(i);
+        if body_want(&path) {
+            out.push((path, v.mtime(i)));
+        }
+        if out.len() >= 260_000 {
+            break;
+        }
+    }
+}
+
+/// 两源叠加的「正文候选」（名字->正文抽取用）
+fn body_candidates_store(prefixes: Option<&[String]>) -> Vec<(String, u32)> {
+    let lows: Option<Vec<String>> = prefixes.map(|ps| ps.iter().map(|p| p.to_lowercase()).collect());
+    let mut out = Vec::new();
+    let gb = SR_BASE.lock().unwrap_or_else(|e| e.into_inner());
+    let gi = SR_IDX.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(b) = gb.as_ref() {
+        body_candidates_from(&BaseView { b }, lows.as_deref(), &mut out);
+    }
+    if let Some(o) = gi.as_ref() {
+        body_candidates_from(o, lows.as_deref(), &mut out);
+    }
+    out
+}
+
+/// 合并两源成 heap 索引并把 overlay 换成空（原子：中间来的补丁进新 overlay，不会丢）
+fn idx_store_take_merged() -> FileIdx {
+    let gb = SR_BASE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut gi = SR_IDX.lock().unwrap_or_else(|e| e.into_inner());
+    let mut m = FileIdx::new();
+    m.built_at = gb
+        .as_ref()
+        .map(|b| b.m.built)
+        .or_else(|| gi.as_ref().map(|i| i.built_at))
+        .unwrap_or_else(|| unix_now() as u64);
+    if let Some(b) = gb.as_ref() {
+        push_view_into(&mut m, &BaseView { b });
+    }
+    if let Some(o) = gi.as_ref() {
+        push_view_into(&mut m, o);
+    }
+    *gi = Some(FileIdx::new());
+    m
+}
+
+/// 保存为 v4 并重映射为主索引；新变更（保存期间）留在 overlay 里，随后补记主索引墓碑。
+fn idx_store_save(install: bool) -> bool {
+    let mut merged = idx_store_take_merged();
+    let dirty = idx_dirty_take();
+    let ok = idx_save(&merged).is_ok();
+    if !ok {
+        // 失败：把当前 overlay 合回来 + 脏目录放回，别丢
+        for d in dirty {
+            idx_dirty_note(&d);
+        }
+        idx_dirty_flush();
+        let cur = SR_IDX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_else(FileIdx::new);
+        push_view_into(&mut merged, &cur);
+        *SR_IDX.lock().unwrap_or_else(|e| e.into_inner()) = Some(merged);
+        return false;
+    }
+    IDX_UNSAVED.store(false, Ordering::SeqCst);
+    if !install {
+        return true;
+    }
+    if let Some(mm) = MappedIdx::open() {
+        let mut lows: Vec<String> = Vec::new();
+        {
+            let gi = SR_IDX.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(o) = gi.as_ref() {
+                for d in &o.dirs_lc {
+                    if !d.is_empty() {
+                        lows.push(d.clone());
+                    }
+                }
+            }
+        }
+        let mut gb = SR_BASE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = BaseState::new(mm);
+        if !lows.is_empty() {
+            st.mark_dir_dead(&lows);
+        }
+        *gb = Some(st);
+        true
+    } else {
+        // 映射失败：退回 heap overlay（merged 不能丢）
+        let cur = SR_IDX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_else(FileIdx::new);
+        push_view_into(&mut merged, &cur);
+        *SR_IDX.lock().unwrap_or_else(|e| e.into_inner()) = Some(merged);
+        false
+    }
+}
+
+/// 装入一棵 heap 索引（重建产物）：清掉 mmap 主索引，先以 overlay 形态服役
+fn store_install_heap(idx: FileIdx) {
+    *SR_BASE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *SR_IDX.lock().unwrap_or_else(|e| e.into_inner()) = Some(idx);
+    SR_LOADED.store(true, Ordering::SeqCst);
+    SR_READY.store(true, Ordering::SeqCst);
+}
+
+fn store_live_count() -> usize {
+    let gb = SR_BASE.lock().unwrap_or_else(|e| e.into_inner());
+    let gi = SR_IDX.lock().unwrap_or_else(|e| e.into_inner());
+    let mut n = gb.as_ref().map(|b| b.live_n()).unwrap_or(0);
+    n += gi.as_ref().map(|i| i.live_len()).unwrap_or(0);
+    n
+}
+
+fn store_dead_count() -> usize {
+    let gb = SR_BASE.lock().unwrap_or_else(|e| e.into_inner());
+    let gi = SR_IDX.lock().unwrap_or_else(|e| e.into_inner());
+    let mut n = gb.as_ref().map(|b| b.dead_n).unwrap_or(0);
+    n += gi.as_ref().map(|i| i.dead).unwrap_or(0);
+    n
+}
+
+fn store_is_empty() -> bool {
+    if SR_BASE.lock().map(|g| g.is_some()).unwrap_or(false) {
+        return false;
+    }
+    !SR_IDX.lock().map(|g| g.is_some()).unwrap_or(false)
+}
+
+fn store_clear() {
+    *SR_BASE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *SR_IDX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 
 fn idx_load_v4(b: &[u8]) -> Option<FileIdx> {
     if b.len() < V4_HEADER {
@@ -34120,8 +34570,7 @@ fn idx_sync_worker() {
             let (fresh, _st) = unsafe { idx_build_all() };
             IDX_GENTLE.store(false, Ordering::SeqCst);
             // 整盘重建已经够贵了，落盘交给空闲限频保存（少 1~2 秒的一核占用）
-            *SR_IDX.lock().unwrap_or_else(|e| e.into_inner()) = Some(fresh);
-            SR_LOADED.store(true, Ordering::SeqCst);
+            store_install_heap(fresh);
             SR_BUILDING.store(false, Ordering::SeqCst);
             IDX_UNSAVED.store(true, Ordering::SeqCst);
             if !root_hit {
@@ -34170,6 +34619,12 @@ fn idx_sync_worker() {
         // 二阶段（锁内）：旧条目打墓碑 + 追加碎片；只做内存移动，毫秒级
         {
             let lows: Vec<String> = part.iter().map(|d| d.to_lowercase()).collect();
+            {
+                let mut gb = SR_BASE.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(bs) = gb.as_mut() {
+                    bs.mark_dir_dead(&lows);
+                }
+            }
             let mut g = SR_IDX.lock().unwrap_or_else(|e| e.into_inner());
             let Some(idx) = g.as_mut() else {
                 IDX_SYNCING.store(false, Ordering::SeqCst);
@@ -34386,40 +34841,7 @@ fn body_load() -> Option<u32> {
 
 /// 从文件名索引里挑出文档候选：(path, mtime)
 fn body_candidates(prefixes: Option<&[String]>) -> Vec<(String, u32)> {
-    let mut out = Vec::new();
-    let g = SR_IDX.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(idx) = g.as_ref() else { return out };
-    // 先用「目录」预过滤：绝大多数条目一次字符串比较就跳过，不再逐条 path_of + to_lowercase
-    let lows: Option<Vec<String>> = prefixes.map(|ps| ps.iter().map(|p| p.to_lowercase()).collect());
-    for i in 0..idx.name_off.len() {
-        if !idx.is_live(i) {
-            continue;
-        }
-        if let Some(ls) = &lows {
-            let did = idx.dir_id[i] as usize;
-            let d = match idx.dirs_lc.get(did) {
-                Some(d) => d.as_str(),
-                None => continue,
-            };
-            let under = ls.iter().any(|p| {
-                d == p.as_str()
-                    || (d.starts_with(p.as_str())
-                        && d.as_bytes().get(p.len()) == Some(&b'\\'))
-            });
-            if !under {
-                continue;
-            }
-        }
-        let path = idx.path_of(i);
-        if !body_want(&path) {
-            continue;
-        }
-        out.push((path, idx.mtime[i]));
-        if out.len() >= 260_000 {
-            break;
-        }
-    }
-    out
+    body_candidates_store(prefixes)
 }
 
 fn body_build_all(limit: Option<usize>) {
@@ -35309,8 +35731,7 @@ unsafe fn sr_chip_rects(dc: HDC, st: &State) -> Vec<(RECT, u8)> {
 /// 后台装载索引：有就先用（哪怕旧），再从后台重建并替换。
 fn search_index_boot() {
     if SR_BOOT.swap(true, Ordering::SeqCst) {
-        // 已经启动过：可能空闲时把索引卸载了 → 只装载（不重建、不全量重抽正文）
-        // ⚠️ 这里绝不能 lock SR_IDX：后台补丁/卸载可能持有锁几百毫秒到几秒，UI 会直接卡死。
+        // 已经启动过：可能空闲时把索引卸载了 → 只装载（优先 mmap，不重建、不全量重抽正文）
         if SR_LOADED.load(Ordering::SeqCst) || SR_LOADING.load(Ordering::SeqCst) || SR_UNLOADING.load(Ordering::SeqCst) {
             return;
         }
@@ -35318,28 +35739,24 @@ fn search_index_boot() {
             return;
         }
         std::thread::spawn(|| {
-            let idx = idx_load();
-            match idx {
-                Some(i) => {
-                    *SR_IDX.lock().unwrap_or_else(|e| e.into_inner()) = Some(i);
-                    SR_LOADED.store(true, Ordering::SeqCst);
-                    SR_READY.store(true, Ordering::SeqCst);
-                    body_load();
-                }
-                None => {
-                    SR_BUILDING.store(true, Ordering::SeqCst);
-                    SR_SCANNED.store(0, Ordering::SeqCst);
-                    let (fresh, _st) = unsafe { idx_build_all() };
-                    let _ = idx_save(&fresh);
-                    *SR_IDX.lock().unwrap_or_else(|e| e.into_inner()) = Some(fresh);
-                    SR_LOADED.store(true, Ordering::SeqCst);
-                    SR_BUILDING.store(false, Ordering::SeqCst);
-                    SR_READY.store(true, Ordering::SeqCst);
-                    body_build_all(None);
-                }
+            if let Some(m) = MappedIdx::open() {
+                *SR_BASE.lock().unwrap_or_else(|e| e.into_inner()) = Some(BaseState::new(m));
+                *SR_IDX.lock().unwrap_or_else(|e| e.into_inner()) = Some(FileIdx::new());
+                SR_LOADED.store(true, Ordering::SeqCst);
+                SR_READY.store(true, Ordering::SeqCst);
+                body_load();
+            } else if let Some(i) = idx_load() {
+                store_install_heap(i);
+                body_load();
+            } else {
+                SR_BUILDING.store(true, Ordering::SeqCst);
+                SR_SCANNED.store(0, Ordering::SeqCst);
+                let (fresh, _st) = unsafe { idx_build_all() };
+                store_install_heap(fresh);
+                SR_BUILDING.store(false, Ordering::SeqCst);
+                body_build_all(None);
             }
             SR_LOADING.store(false, Ordering::SeqCst);
-            // 卸载期间监听攒下的变化，装好后补一轮
             let has = IDX_CHANGED.lock().map(|v| !v.is_empty()).unwrap_or(false);
             if has {
                 let mut guard = 0;
@@ -35359,24 +35776,33 @@ fn search_index_boot() {
     SR_LOADING.store(true, Ordering::SeqCst);
     std::thread::spawn(|| {
         let now = unix_now() as u64;
-        let mut idx = idx_load();
-        // 有实时监听兜着，整盘兜底重建从 7 天收到 **24 小时**（覆盖监听盲区）
-        let stale = idx
-            .as_ref()
-            .map(|i| {
-                // 测试沙箱：拷来的旧索引别每次开机都整盘重建
-                std::env::var_os("PIPIE_IDX_NO_REBUILD").is_none() && now > i.built_at + 86400
-            })
-            .unwrap_or(true);
-        // ⚠️ 旧索引**先装上、先能搜**（Everything 那种「正在更新数据库、不能搜」正是这里做反了）；
-        //    过期的旧数据在后台重建期间继续用，重建完再原子换掉。
-        if let Some(i) = idx.take() {
-            *SR_IDX.lock().unwrap_or_else(|e| e.into_inner()) = Some(i);
+        let mut built: u64 = 0;
+        let mut have = false;
+        if let Some(m) = MappedIdx::open() {
+            built = m.built;
+            *SR_BASE.lock().unwrap_or_else(|e| e.into_inner()) = Some(BaseState::new(m));
+            *SR_IDX.lock().unwrap_or_else(|e| e.into_inner()) = Some(FileIdx::new());
             SR_LOADED.store(true, Ordering::SeqCst);
             SR_READY.store(true, Ordering::SeqCst);
+            have = true;
+        } else if let Some(i) = idx_load() {
+            built = i.built_at;
+            store_install_heap(i);
+            have = true;
         }
+        if !have {
+            // 首次安装：没有旧索引可服役，只能先扫一遍（一次性）
+            SR_BUILDING.store(true, Ordering::SeqCst);
+            SR_SCANNED.store(0, Ordering::SeqCst);
+            let (fresh, _st) = unsafe { idx_build_all() };
+            built = fresh.built_at;
+            store_install_heap(fresh);
+            SR_BUILDING.store(false, Ordering::SeqCst);
+            IDX_UNSAVED.store(true, Ordering::SeqCst);
+        }
+        let stale = std::env::var_os("PIPIE_IDX_NO_REBUILD").is_none() && now > built + 86400;
         if stale {
-            // 不阻塞打开：先用旧索引；30 秒后在低优先级线程里温和重建（每 64 文件睡 2ms）
+            // 不阻塞打开：先用旧索引；30 秒后在低优先级线程里温和重建
             std::thread::spawn(|| {
                 std::thread::sleep(std::time::Duration::from_secs(30));
                 if SR_BUILDING.swap(true, Ordering::SeqCst) {
@@ -35387,24 +35813,20 @@ fn search_index_boot() {
                 IDX_GENTLE.store(true, Ordering::SeqCst);
                 let (fresh, _st) = unsafe { idx_build_all() };
                 IDX_GENTLE.store(false, Ordering::SeqCst);
-                *SR_IDX.lock().unwrap_or_else(|e| e.into_inner()) = Some(fresh);
-                SR_LOADED.store(true, Ordering::SeqCst);
+                store_install_heap(fresh);
                 SR_BUILDING.store(false, Ordering::SeqCst);
-                SR_READY.store(true, Ordering::SeqCst);
                 IDX_UNSAVED.store(true, Ordering::SeqCst);
                 unsafe { post(WM_APP_IDXSYNCED, 0, 0); }
             });
         }
-        // 索引就绪后开启实时监听（几秒内增量补进来）
         idx_watch_start();
-        // 正文索引：有就直接用（即使 built_at 对不上 —— 重建整盘索引不等于正文全失效，
-        // 全量重抽要走几十万文件、开机就吃满一个核）。只有正文缺失/为空才全量建。
+        // 正文索引：有就直接用；只有缺失/为空才全量建
         let loaded = body_load();
         let empty = BODY_DOCS.lock().map(|g| g.is_empty()).unwrap_or(true);
         if loaded.is_none() || empty {
             body_build_all(None);
         }
-        // 上次没落盘的变更：只补扫这些目录（通常几十个），不用整盘重扫
+        // 上次没落盘的变更：只补扫这些目录（通常几十个）
         idx_dirty_replay();
         SR_LOADING.store(false, Ordering::SeqCst);
     });
@@ -35413,40 +35835,25 @@ fn search_index_boot() {
 /// 空闲卸载：把 88 万条文件索引 + 正文索引从内存里放掉，回到几 MB。
 /// 监听线程继续跑，变化留在 IDX_CHANGED 里；下次打开检索时只装载、不重建。
 fn search_index_unload() {
-    // 整个流程放后台：UI 上锁/克隆 60MB 会被补丁、保存线程拖住，表现就是卡几十秒
+    // 整个流程放后台：UI 上锁/合并 90MB 会被补丁、保存线程拖住
     if SR_UNLOADING.swap(true, Ordering::SeqCst) {
         return;
     }
     std::thread::spawn(|| {
         let h = SEARCH_HWND.load(Ordering::SeqCst);
         let still_hidden = h == 0 || !unsafe { IsWindowVisible(HWND(h as *mut c_void)) }.as_bool();
-        if still_hidden {
-            // take 出来再解锁：持锁只在一瞬，克隆/写盘/析构都在锁外
-            let taken = {
-                let mut g = SR_IDX.lock().unwrap_or_else(|e| e.into_inner());
-                g.take()
-            };
-            if let Some(old) = taken {
-                BODY_DOCS.lock().unwrap_or_else(|e| e.into_inner()).clear();
-                BODY_READY.store(false, Ordering::SeqCst);
-                SR_LOADED.store(false, Ordering::SeqCst);
-                SR_READY.store(false, Ordering::SeqCst);
-                if IDX_UNSAVED.load(Ordering::SeqCst) {
-                    IDX_UNSAVED.store(false, Ordering::SeqCst);
-                    // 有未落盘改动：这棵旧索引已包含此刻全部变更 → 先取走脏日志，失败再放回
-                    let dirty = idx_dirty_take();
-                    std::thread::spawn(move || {
-                        if idx_save(&old).is_err() {
-                            for d in dirty {
-                                idx_dirty_note(&d);
-                            }
-                            idx_dirty_flush();
-                        }
-                    });
-                }
-                if std::env::var_os("PIPIE_IDXLOG").is_some() {
-                    eprintln!("[idx] unloaded");
-                }
+        if still_hidden && SR_LOADED.load(Ordering::SeqCst) {
+            // 有未落盘改动：合并两源写盘（不重映射，反正要卸载）
+            if IDX_UNSAVED.load(Ordering::SeqCst) {
+                let _ = idx_store_save(false);
+            }
+            store_clear();
+            BODY_DOCS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            BODY_READY.store(false, Ordering::SeqCst);
+            SR_LOADED.store(false, Ordering::SeqCst);
+            SR_READY.store(false, Ordering::SeqCst);
+            if std::env::var_os("PIPIE_IDXLOG").is_some() {
+                eprintln!("[idx] unloaded");
             }
         }
         SR_UNLOADING.store(false, Ordering::SeqCst);
@@ -35470,27 +35877,16 @@ fn idx_maybe_save_async() {
     {
         std::thread::spawn(|| {
             std::thread::sleep(std::time::Duration::from_secs(8));
-            let snap = {
-                let g = SR_IDX.lock().unwrap_or_else(|e| e.into_inner());
-                g.as_ref().cloned()
-            };
-            if let Some(i) = snap {
-                let dirty = idx_dirty_take();
-                if idx_save(&i).is_ok() {
-                    IDX_UNSAVED.store(false, Ordering::SeqCst);
-                } else {
-                    for d in dirty {
-                        idx_dirty_note(&d);
-                    }
-                    idx_dirty_flush();
-                }
-            }
+            let _ = idx_store_save(true);
         });
     }
 }
 
 /// 索引是哪天建的（0 = 还没装）
 fn idx_built_at() -> u64 {
+    if let Some(b) = SR_BASE.lock().ok().and_then(|g| g.as_ref().map(|b| b.m.built)) {
+        return b;
+    }
     SR_IDX
         .lock()
         .ok()
@@ -35499,11 +35895,7 @@ fn idx_built_at() -> u64 {
 }
 
 fn sr_index_count() -> usize {
-    SR_IDX
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|i| i.len()))
-        .unwrap_or(0)
+    store_live_count()
 }
 
 /// 列表里的一行：文件，或「目录聚合」下的目录头。
@@ -35595,18 +35987,8 @@ unsafe fn sr_apply(st: &mut State) {
         return;
     }
     let t0 = std::time::Instant::now();
-    let hits = {
-        let g = SR_IDX.lock().unwrap_or_else(|e| e.into_inner());
-        match g.as_ref() {
-            Some(idx) => {
-                // 有筛选时多取一些，避免先截断再筛掉导致结果不足
-                let lim = if sr_filter_n(st) > 0 || !st.sr_types.is_empty() { SR_LIMIT * 4 } else { SR_LIMIT };
-                idx_search(idx, &q, lim, unix_now() as u32)
-            }
-            None => Vec::new(),
-        }
-    };
-    let mut hits = hits;
+    let lim = if sr_filter_n(st) > 0 || !st.sr_types.is_empty() { SR_LIMIT * 4 } else { SR_LIMIT };
+    let mut hits = idx_search_store(&q, lim, unix_now() as u32);
     // 正文命中（名字没搜到、但内容里有的文档）
     if st.sr_body_ok && BODY_READY.load(Ordering::Relaxed) && q.chars().count() >= 2 && hits.len() < 30 {
         let toks: Vec<String> = q.split_whitespace().map(|t| t.to_lowercase()).collect();
@@ -36118,6 +36500,13 @@ unsafe fn sr_ime_place(st: &State, hwnd: HWND) {
 unsafe fn open_search(st: &mut State) {
     let h = SEARCH_HWND.load(Ordering::SeqCst);
     if h == 0 || st.sr_shown || !st.sr_on {
+        // 门禁三条分支以前静默 return —— “弹不出”刚好落这儿、日志里查不到。
+        clip_log(&format!(
+            "search open SKIP h={} shown={} on={}",
+            h != 0,
+            st.sr_shown as u8,
+            st.sr_on as u8
+        ));
         return;
     }
     close_clip(st);
@@ -37065,16 +37454,17 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                         if fg == hwnd {
                             st.sr_had_fg = true;
                         } else if !fg.is_invalid() && !fg_is_pv {
-                            // 拿到过前台之后再丢焦点 = 用户点了别处 → 立即收；
-                            // 只有“一开始就没抢到”才在宽限期内补抢（防原程序把前台抢回去）
-                            if !st.sr_had_fg && (now_s() - st.sr_fg0) < CARD_FG_KEEP {
-                                focus_window(hwnd);
-                            } else if !sr_cursor_on_cards(st, hwnd) {
+                            // 用户 2026-12-03 拍板：焦点一走就立刻收，不做 2 秒补抢。
+                            // 2 秒补抢会让「点别处」等满 2 秒才关（日志 age=2.31/2.57）。
+                            // 外层 CARD_FG_GRACE=0.45s 已挡住 ShowWindow 同步送的
+                            // WA_INACTIVE，那道门槛是技术保护、不是体验宽限。
+                            // 鼠标停在卡/预览上 = 用户正在用，不收。
+                            if !sr_cursor_on_cards(st, hwnd) {
                                 clip_log(&format!(
-                                    "search close fg cls={} on_card={} pv={}",
+                                    "search close fg cls={} on_card=0 pv={} age={:.2}",
                                     win_class_name(fg),
-                                    sr_cursor_on_cards(st, hwnd) as u8,
-                                    st.pv_shown as u8
+                                    st.pv_shown as u8,
+                                    now_s() - st.sr_fg0
                                 ));
                                 close_search(st);
                             }
@@ -37099,15 +37489,14 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 && std::env::var_os("PIPIE_KEEP_CARDS").is_none()
             {
                 if st.sr_shown {
-                    // 同上：拿到过前台后，WA_INACTIVE 就是用户点了别处 → 立即收
-                    if !st.sr_had_fg && (now_s() - st.sr_fg0) < CARD_FG_KEEP {
-                        focus_window(hwnd);
-                    } else if !sr_cursor_on_cards(st, hwnd) {
+                    // 同 TIMER_SR_FG：焦点一走就收（外层 CARD_FG_GRACE 门槛已挡住
+                    // ShowWindow 同步送的 WA_INACTIVE），鼠标在卡/预览上不收。
+                    if !sr_cursor_on_cards(st, hwnd) {
                         clip_log(&format!(
-                            "search close act cls={} on_card={} pv={}",
+                            "search close act cls={} on_card=0 pv={} age={:.2}",
                             win_class_name(GetForegroundWindow()),
-                            sr_cursor_on_cards(st, hwnd) as u8,
-                            st.pv_shown as u8
+                            st.pv_shown as u8,
+                            now_s() - st.sr_fg0
                         ));
                         close_search(st);
                     }
