@@ -18,7 +18,7 @@
 //! 生命周期：托盘菜单 + 全局热键 Ctrl+Alt+R 可开启/停止监听
 //!   停止后卸载鼠标低级钩子（UnhookWindowsHookEx），零监听开销
 //!
-//! 操作：按住中键（或侧键）呼出 → 悬停应用展开内容 → 松开执行；Esc / 点其他键取消
+//! 操作：按住中键（或上侧键）呼出 → 悬停应用展开内容 → 松开执行；Esc / 点其他键取消
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -439,7 +439,7 @@ const LAND_SECS: f64 = 0.22;
 const REVEAL_SECS: f64 = 6.0;
 /// 启动气泡只讲一件事：怎么叫我出来。副行点明默认键（用户 2026-11-09 定稿）。
 const REVEAL_MSG: &str = "快捷键可以呼出我";
-const REVEAL_SUB: &str = "默认鼠标侧键";
+const REVEAL_SUB: &str = "默认鼠标上侧键";
 
 struct DecorDef { id: &'static str, name: &'static str, behind: bool, png: &'static [u8] }
 
@@ -1095,6 +1095,8 @@ struct State {
     sr_body_ok: bool,
     /// 打字防抖：55ms 内没有新输入才真正检索（每次全盘扫描 ~30-40ms，别按每个字跑）
     sr_search_pend: bool,
+    /// 上次实际检索的「查询+筛选」签名：同签名重搜（正文补搜/索引同步）保留滚动位置
+    sr_applied_key: String,
     /// 类型筛选：SR_TYPES 下标，可多选（组内任一）；空 = 全部
     sr_types: Vec<u8>,
     sr_type_open: bool,
@@ -1415,7 +1417,7 @@ struct State {
     key_rhold: bool,
     // ── 自定义触发（录制下一次输入：鼠标键 / 键盘组合键）──
     trig_custom_kind: u8,   // 0 无 / 1 鼠标 / 2 键盘
-    trig_custom_btn: u8,    // 鼠标键：1 左 2 右 3 中 4 X1 5 X2（右键不收录，长按右键专属）
+    trig_custom_btn: u8,    // 鼠标键：只收 4（下侧键 X1）；上侧键 X2 走默认 key_side 开关
     trig_custom_vk: u32,    // 键盘虚拟键码
     trig_custom_mods: u8,   // 修饰键：1 Ctrl 2 Alt 4 Shift 8 Win
     trig_capturing: bool,   // 录制态（设置页显示「请按下…」）
@@ -1763,6 +1765,7 @@ impl State {
             sr_drag: false,
             sr_body_ok: true,
             sr_search_pend: false,
+            sr_applied_key: String::new(),
             sr_types: Vec::new(),
             sr_type_open: false,
             sr_type_hover: None,
@@ -1942,7 +1945,7 @@ impl State {
 
             // 设置
             theme: 1,
-            // 默认只开「鼠标侧键」呼出（用户 2026-10-18 拍板）：中键在浏览器/软件里
+            // 默认只开「鼠标上侧键 X2」呼出（用户 2026-10-18 拍板）：中键在浏览器/软件里
             // 常被用作「新标签/平移」，易误触；右键长按也不开。
             key_middle: false,
             key_side: true,
@@ -12918,7 +12921,9 @@ unsafe fn read_persistent(st: &mut State) {
             } else if let Some(v) = get("trig_custom_kind=") {
                 st.trig_custom_kind = v.parse::<u8>().unwrap_or(0);
             } else if let Some(v) = get("trig_custom_btn=") {
-                st.trig_custom_btn = v.parse::<u8>().unwrap_or(0);
+                // legacy 里录过的其它鼠标键一律作废；自定义鼠标触发现在只认下侧键 X1
+                let b = v.parse::<u8>().unwrap_or(0);
+                st.trig_custom_btn = if b == 4 { 4 } else { 0 };
             } else if let Some(v) = get("trig_custom_vk=") {
                 st.trig_custom_vk = v.parse::<u32>().unwrap_or(0);
             } else if let Some(v) = get("trig_custom_mods=") {
@@ -16510,25 +16515,33 @@ unsafe extern "system" fn mouse_hook_impl(code: i32, w: WPARAM, l: LPARAM) -> LR
         }
     }
 
-    // 录制态：抓下一次输入。所有鼠标键均不收录（中/侧键已有独立开关、右键=长按右键专属、
-    //    左键=全局点击会破坏正常操作）；仅键盘组合键可录为自定义触发。
+    // 录制态：抓下一次输入。只收键盘组合键与鼠标下侧键 X1；
+    //    上侧键 X2 / 中键已有独立开关、右键=长按右键专属、左键会破坏正常操作。
     if CAPTURE_TRIGGER.load(Ordering::Relaxed) {
         let btn = match w.0 as u32 {
             WM_LBUTTONDOWN => 1,
             WM_RBUTTONDOWN => 2,
             WM_MBUTTONDOWN => 3,
             WM_XBUTTONDOWN => {
-                let xb = ((w.0 >> 16) & 0xffff) as u16;
-                if xb == 0x0001 { 4 } else { 5 }
+                // ⚠️ X1/X2 号在 MSLLHOOKSTRUCT.mouseData 高 16 位，**不在 wParam 高位**
+                // （滚轮已经踩过同一个坑，见下面 WM_MOUSEWHEEL 分支）
+                let xb = ((*(l.0 as *const MsLlHook)).mouse_data >> 16) as u16;
+                if xb == 1 { 4 } else { 5 }
             }
             _ => 0,
         };
         if btn != 0 {
-            // 所有鼠标键都不作为「自定义触发」录制：中/侧键已有上方独立开关、
-            // 右键=长按右键专属、左键会破坏正常左键操作。显式反馈「不可用作触发键」，
-            // 但 **⚠️ 绝不吞掉这次点击**：吞掉的话点击永远到不了设置窗，
-            // 录制中的「取消录制」按钮就是个摆设（用户 2026-10-13 报
-            // 「一旦开始录制就必须录制完」正是这个原因）。放行后：
+            if btn == 4 {
+                // 鼠标下侧键 X1 可录为自定义触发；上侧键 X2 走默认开关。
+                CAP_KIND.store(1, Ordering::SeqCst);
+                CAP_BTN.store(4, Ordering::SeqCst);
+                CAPTURE_TRIGGER.store(false, Ordering::SeqCst);
+                post_trigcap();
+                // ⚠️ 仍不吞点击：录制中的「取消录制」按钮必须能点（用户 2026-10-13 报）
+                return CallNextHookEx(None, code, w, l);
+            }
+            // 左键/右键/中键/X2 不作为自定义触发：X2 已有默认开关、右键=长按右键专属、
+            // 中键已有独立开关、左键破坏正常操作。显式反馈但 **绝不吞掉这次点击**：
             //   · 点「取消录制」→ 正常退出录制
             //   · 点到别处 → 照常传给下面的程序（不打断用户）
             CAP_BAD.store(btn, Ordering::SeqCst);
@@ -16553,7 +16566,7 @@ unsafe extern "system" fn mouse_hook_impl(code: i32, w: WPARAM, l: LPARAM) -> LR
     }
 
     if !MENU_OPEN.load(Ordering::Relaxed) {
-        // 呼出键：中键 / 侧键，两个开关各自独立（可都开）
+        // 呼出键：中键 / 上侧键 X2，两个开关各自独立（可都开）
         // 例外名单命中（或全屏）→ 呼出键**直接放行**，连键盘钩子都不用装
         // 鼠标键 → 按钮编号；自定义鼠标触发按录得的键号匹配
         let btn = match m {
@@ -16561,8 +16574,8 @@ unsafe extern "system" fn mouse_hook_impl(code: i32, w: WPARAM, l: LPARAM) -> LR
             WM_RBUTTONDOWN => 2,
             WM_MBUTTONDOWN => 3,
             WM_XBUTTONDOWN => {
-                let xb = ((w.0 >> 16) & 0xffff) as u16;
-                if xb == 0x0001 { 4 } else { 5 }
+                let xb = ((*(l.0 as *const MsLlHook)).mouse_data >> 16) as u16;
+                if xb == 1 { 4 } else { 5 }
             }
             _ => 0,
         };
@@ -16571,7 +16584,8 @@ unsafe extern "system" fn mouse_hook_impl(code: i32, w: WPARAM, l: LPARAM) -> LR
             && !CAPTURE_TRIGGER.load(Ordering::Relaxed)
             && (match btn {
                 3 => OPT_MIDDLE.load(Ordering::Relaxed),
-                4 | 5 => OPT_SIDE.load(Ordering::Relaxed),
+                5 => OPT_SIDE.load(Ordering::Relaxed), // 上侧键 X2：默认开关
+                // 下侧键 X1（4）不走默认开关，只由自定义触发（OPT_CUSTOM_MOUSE==4）负责
                 _ => false,
             } || OPT_CUSTOM_MOUSE.load(Ordering::Relaxed) == btn);
         if fire {
@@ -20274,7 +20288,7 @@ WM_APP_DISMISS_FG => {
                         trim_working_set();
                     }
                 }
-                // 检索索引空闲卸载：关掉检索卡 N 秒（默认 120s）后把索引从内存放掉，
+                // 检索索引空闲卸载：关掉检索卡 N 秒（默认 30s）后把索引从内存放掉，
                 // 平时只占几 MB；下次打开检索时从 files.idx 装载（~0.5s），不重建。
                 let closed = SR_CLOSED_AT.load(Ordering::Relaxed);
                 if closed != 0
@@ -20783,12 +20797,17 @@ fn trig_cancel_rect() -> RECT {
     RECT { left: S_X1 - 88, top: TRIG_ROW_Y + 5, right: S_X1 - 8, bottom: TRIG_ROW_Y + 29 }
 }
 
+/// 自定义触发当前是否真的有效（legacy ini 里 kind=1 但键号不是 X1 的，一律当没设）
+fn trig_custom_on(st: &State) -> bool {
+    st.trig_custom_kind == 2 || (st.trig_custom_kind == 1 && st.trig_custom_btn == 4)
+}
+
 /// 自定义触发芯片上的文案（呼出方式区第 4 个按钮）：
 /// 未设置=「自定义」；录制中=「录制中…」；已设置=「✓ <绑定>」。
 fn trig_chip_label(st: &State) -> String {
     if st.trig_capturing {
         "录制中…".to_string()
-    } else if st.trig_custom_kind == 1 {
+    } else if st.trig_custom_kind == 1 && st.trig_custom_btn == 4 {
         format!("✓ {}", mouse_name(st.trig_custom_btn))
     } else if st.trig_custom_kind == 2 {
         format!("✓ {}", combo_str(st.trig_custom_mods, st.trig_custom_vk))
@@ -20800,7 +20819,7 @@ fn trig_chip_label(st: &State) -> String {
 fn mouse_name(btn: u8) -> &'static str {
     match btn {
         1 => "鼠标左键", 2 => "鼠标右键", 3 => "鼠标中键",
-        4 => "鼠标侧键X1", 5 => "鼠标侧键X2", _ => "鼠标键",
+        4 => "鼠标下侧键", 5 => "鼠标上侧键", _ => "鼠标键",
     }
 }
 
@@ -21680,7 +21699,7 @@ fn guide_text(i: usize) -> (&'static str, &'static [&'static str]) {
         0 => (
             "自定义按键",
             &[
-                "中键、侧键、长按右键都能用，也可以点",
+                "中键、上侧键、长按右键都能用，也可以点",
                 "这里录一个自己的组合键（比如 Ctrl+W），",
                 "录完按下就呼出。",
             ],
@@ -22242,12 +22261,12 @@ unsafe fn s_paint_act(st: &mut State, dc: HDC, pal: &Pal) {
     let y = ACT_TOP_Y;
     g_text(dc, "呼出方式", RECT { left: S_X0, top: y, right: S_X1, bottom: y + ACT_LABEL_H },
         pal.ink, st.sf_bold, false);
-    let labels = ["鼠标中键", "鼠标侧键", "长按右键", "自定义"];
+    let labels = ["鼠标中键", "鼠标上侧键", "长按右键", "自定义"];
     let on_flags = [
         st.key_middle,
         st.key_side,
         st.key_rhold,
-        st.trig_custom_kind != 0 || st.trig_capturing,
+        trig_custom_on(st) || st.trig_capturing,
     ];
     for i in 0..4 {
         let r = s_strip(i, ACT_CHIPS_Y, 118, 10, ACT_CHIPS_H);
@@ -22272,15 +22291,15 @@ unsafe fn s_paint_act(st: &mut State, dc: HDC, pal: &Pal) {
                 "✗ 鼠标右键不可用作触发键（已用于「长按右键」），请改按键盘组合键".to_string()
             } else if st.trig_capture_bad == 3 {
                 "✗ 鼠标中键已可在上方单独勾选，无需录制为自定义触发键".to_string()
-            } else if st.trig_capture_bad == 4 || st.trig_capture_bad == 5 {
-                "✗ 鼠标侧键已可在上方单独勾选，无需录制为自定义触发键".to_string()
+            } else if st.trig_capture_bad == 5 {
+                "✗ 鼠标上侧键已可在上方单独勾选，无需录制为自定义触发键".to_string()
             } else {
-                "按键盘组合键（如 Ctrl+W）".to_string()
+                "按键盘组合键（如 Ctrl+W）或鼠标下侧键（X1）".to_string()
             }
-        } else if st.trig_custom_kind != 0 {
+        } else if trig_custom_on(st) {
             "已启用 · 再次点击可重新录制".to_string()
         } else {
-            "点击「自定义」录制一个触发键（如 Ctrl+W）".to_string()
+            "点击「自定义」录制键盘组合键或鼠标下侧键（X1）".to_string()
         };
         // 录制中右侧要放「取消录制」按钮 → 正文得相应收窄，别被压住
         g_text(dc, &detail,
@@ -22301,7 +22320,7 @@ unsafe fn s_paint_act(st: &mut State, dc: HDC, pal: &Pal) {
                 Some(mixc(pal.paper, pal.ink, 0.22 + 0.30 * hvc)), 1);
             g_text(dc, "取消录制", cr, mixc(pal.paper, pal.ink, 0.60 - 0.35 * hvc),
                 st.sf_small, true);
-        } else if st.trig_custom_kind != 0 {
+        } else if trig_custom_on(st) {
             let xr = trig_clear_rect();
             let hvc = hov(st, Ctl::TrigClear);
             g_rrect(dc, xr, 6,
@@ -22685,12 +22704,12 @@ fn about_hotkeys(st: &State) -> String {
         v.push("鼠标中键".to_string());
     }
     if st.key_side {
-        v.push("鼠标侧键".to_string());
+        v.push("鼠标上侧键".to_string());
     }
     if st.key_rhold {
         v.push("长按右键".to_string());
     }
-    if st.trig_custom_kind == 1 {
+    if st.trig_custom_kind == 1 && st.trig_custom_btn == 4 {
         v.push(mouse_name(st.trig_custom_btn).to_string());
     } else if st.trig_custom_kind == 2 {
         v.push(combo_str(st.trig_custom_mods, st.trig_custom_vk));
@@ -22986,7 +23005,7 @@ fn s_hit(st: &State, x: i32, y: i32) -> Ctl {
                 return Ctl::TrigCancel;
             }
             // 自定义触发「✕」清除（已设置时），先于行为开关行判
-            if in_rect(trig_clear_rect(), x, y) && st.trig_custom_kind != 0 {
+            if in_rect(trig_clear_rect(), x, y) && trig_custom_on(st) {
                 return Ctl::TrigClear;
             }
             // ⚠️⚠️ 「?」必须**先于开关行**判：它就落在 `act_sw_row` 里面，
@@ -23581,7 +23600,7 @@ unsafe fn s_click(st: &mut State, hwnd: HWND, x: i32, y: i32) {
                 // 再点一次芯片 = 取消录制（走同一个取消函数，别写第二份）
                 cancel_trig_capture();
             } else {
-                // 进入录制态：下一次**键盘组合键**即成为触发键（鼠标键不收录）
+                // 进入录制态：下一次键盘组合键或鼠标下侧键 X1 即成为触发键
                 st.trig_capturing = true;
                 st.trig_capture_bad = 0;
                 CAP_BAD.store(0, Ordering::SeqCst);
@@ -24354,10 +24373,12 @@ fn apply_key_opts(st: &State) {
     OPT_MIDDLE.store(st.key_middle, Ordering::SeqCst);
     OPT_SIDE.store(st.key_side, Ordering::SeqCst);
     OPT_RHOLD.store(st.key_rhold, Ordering::SeqCst);
-    // 自定义触发只接受键盘组合：所有鼠标键都不再作为自定义触发键
-    // （中/侧键已有上方独立开关；左键破坏正常操作；右键=长按右键专属）。
-    // 录制端已拒绝，这里再兜底——legacy ini 里残留的 kind=1 也不武装鼠标钩子。
-    OPT_CUSTOM_MOUSE.store(0, Ordering::SeqCst);
+    // 自定义触发：键盘组合，或鼠标下侧键 X1（btn=4）；上侧键 X2 走默认开关。
+    // 这里再兜底一次——legacy ini 里残留的其它 kind=1 键号不武装。
+    OPT_CUSTOM_MOUSE.store(
+        if st.trig_custom_kind == 1 && st.trig_custom_btn == 4 { 4 } else { 0 },
+        Ordering::SeqCst,
+    );
     OPT_CUSTOM_VK.store(if st.trig_custom_kind == 2 { st.trig_custom_vk } else { 0 }, Ordering::SeqCst);
     OPT_CUSTOM_MODS.store(if st.trig_custom_kind == 2 { st.trig_custom_mods } else { 0 }, Ordering::SeqCst);
     // 键盘组合触发 = opt-in 常驻键盘钩子（用户显式设置才挂，避开「常挂导致打字卡顿」）
@@ -35239,10 +35260,14 @@ fn search_entries<V: IdxView + ?Sized>(
 fn search_dirs<V: IdxView + ?Sized>(
     v: &V,
     toks: &[&[u8]],
+    ascii_flags: &[bool],
     budget: usize,
     hits: &mut Vec<FileHit>,
 ) {
     let start = hits.len();
+    // 目录不进文件条目（idx_walk 只 push 文件），所以拼音只能在这里补：
+    // 每个目录只转一次键，多个 token 复用，且只在原名/全路径都没命中时才转。
+    let mut py_cache: Vec<Option<(String, String)>> = vec![None; v.ndirs()];
     for d in 0..v.ndirs() {
         if !v.dir_live(d) {
             continue;
@@ -35260,13 +35285,32 @@ fn search_dirs<V: IdxView + ?Sized>(
         }
         let mut score = 0i32;
         let mut all = true;
-        for t in toks.iter() {
+        for (ti, t) in toks.iter().enumerate() {
             match mem_find_lc(leaf_lc, t) {
                 Some(0) if leaf_lc.len() == t.len() => score += 80,
                 Some(0) => score += 55,
                 Some(_) => score += 35,
                 None => {
-                    if mem_find_lc(full_lc, t).is_some() {
+                    let mut sp = 0;
+                    if ascii_flags.get(ti).copied().unwrap_or(false) {
+                        if py_cache[d].is_none() {
+                            let leaf_s = String::from_utf8_lossy(leaf_lc);
+                            py_cache[d] = Some(search_pinyin_keys(&leaf_s));
+                        }
+                        if let Some((ini, full)) = py_cache[d].as_ref() {
+                            let ts = std::str::from_utf8(t).unwrap_or("");
+                            if full.starts_with(ts) {
+                                sp = 45;
+                            } else if ini.contains(ts) {
+                                sp = 30;
+                            } else if full.contains(ts) {
+                                sp = 22;
+                            }
+                        }
+                    }
+                    if sp > 0 {
+                        score += sp;
+                    } else if mem_find_lc(full_lc, t).is_some() {
                         score += 8;
                     } else {
                         all = false;
@@ -35315,10 +35359,15 @@ fn search_finish(hits: &mut Vec<FileHit>, limit: usize, now: u32) {
                         h.score += b;
                     }
                 }
-                hits.sort_by(|a, b| b.score.cmp(&a.score).then(b.mtime.cmp(&a.mtime)));
             }
         }
     }
+    // 常用类型温和加权（±15），放在使用频次之后，一起重排。
+    // 只改排序顺序，不过滤——图二那种 SDK 头文件依然搜得到，只是不再霸占前排。
+    for h in hits.iter_mut().take(top) {
+        h.score += sr_type_bonus(h);
+    }
+    hits.sort_by(|a, b| b.score.cmp(&a.score).then(b.mtime.cmp(&a.mtime)));
     hits.truncate(limit);
 }
 
@@ -35332,7 +35381,7 @@ pub fn search_one<V: IdxView + ?Sized>(
 ) {
     let ascii_flags: Vec<bool> = toks.iter().map(|t| t.iter().all(|b| b.is_ascii_alphanumeric())).collect();
     search_entries(v, toks, &ascii_flags, now, cap, hits);
-    search_dirs(v, toks, cap * 2, hits);
+    search_dirs(v, toks, &ascii_flags, cap * 2, hits);
 }
 
 /// 分词（空格）都命中：优先文件名，其次目录路径；命中位置/完整度给分，再叠 mtime 新鲜度。
@@ -35391,9 +35440,13 @@ fn sr_sheet() -> RECT {
 /// 排序/聚合方式：0 相关度（默认）· 1 时间倒序 · 2 目录聚合
 const SR_SORT_NAMES: [&str; 5] = ["相关度", "时间", "名称", "大小", "路径"];
 
-/// 「常用文件」筛选：0 = 全部；名字会显示在下拉里
-const SR_TYPES: [(&str, &[&str]); 10] = [
+/// 「常用类型」筛选：0 = 全部；名字会显示在下拉里。
+/// 2 = 文件夹（没有扩展名，单列一条按 is_dir 判断）。
+const SR_T_FOLDER: u8 = 2;
+const SR_TYPES: [(&str, &[&str]); 12] = [
     ("全部", &[]),
+    ("程序", &["exe", "msi", "app", "lnk"]),
+    ("文件夹", &[]),
     ("Word", &["doc", "docx", "docm", "dotx", "wps", "rtf", "odt"]),
     ("Excel", &["xls", "xlsx", "xlsm", "csv"]),
     ("PPT", &["ppt", "pptx"]),
@@ -35412,7 +35465,10 @@ const SR_TYPES: [(&str, &[&str]); 10] = [
     ("音视频", &["mp3", "wav", "flac", "m4a", "aac", "mp4", "mkv", "avi", "mov", "wmv", "webm"]),
 ];
 
-fn sr_type_ok(path: &str, t: u8) -> bool {
+fn sr_type_ok(path: &str, is_dir: bool, t: u8) -> bool {
+    if t == SR_T_FOLDER {
+        return is_dir;
+    }
     let Some((_, exts)) = SR_TYPES.get(t as usize) else {
         return true;
     };
@@ -35427,15 +35483,35 @@ fn sr_type_ok(path: &str, t: u8) -> bool {
 }
 
 /// 类型组：空 = 全部；多选 = 组内任一匹配
-fn sr_types_ok(path: &str, types: &[u8]) -> bool {
-    types.is_empty() || types.iter().any(|t| sr_type_ok(path, *t))
+fn sr_types_ok(path: &str, is_dir: bool, types: &[u8]) -> bool {
+    types.is_empty() || types.iter().any(|t| sr_type_ok(path, is_dir, *t))
 }
 
 fn sr_types_label(types: &[u8]) -> String {
     match types {
-        [] => "常用文件".to_string(),
-        [t] => SR_TYPES.get(*t as usize).map(|x| x.0).unwrap_or("常用文件").to_string(),
-        _ => format!("常用文件·{}", types.len()),
+        [] => "常用类型".to_string(),
+        [t] => SR_TYPES.get(*t as usize).map(|x| x.0).unwrap_or("常用类型").to_string(),
+        _ => format!("常用类型·{}", types.len()),
+    }
+}
+
+/// 常用类型温和加权：程序/办公文档/文件夹 +15，开发素材（头文件/库/中间产物）-15。
+/// 只影响「相关度」排序的 tie-break，不改变名字匹配分档，也不过滤任何结果。
+fn sr_type_bonus(h: &FileHit) -> i32 {
+    if h.is_dir {
+        return 15;
+    }
+    let ext = std::path::Path::new(&h.path)
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "exe" | "msi" | "app" | "lnk"
+        | "doc" | "docx" | "docm" | "dotx" | "wps" | "rtf" | "odt"
+        | "xls" | "xlsx" | "xlsm" | "csv" | "ppt" | "pptx" | "pdf" => 15,
+        "h" | "c" | "cpp" | "hpp" | "cs" | "java" | "lib" | "obj" | "pdb" | "dll"
+        | "ilk" | "exp" | "a" | "o" => -15,
+        _ => 0,
     }
 }
 
@@ -35575,7 +35651,7 @@ unsafe fn sr_caret_x(st: &State, idx: usize) -> i32 {
     (ir.left + 14 + s_text_w(st.c_lo_dc, &prefix, st.cf_note)).min(ir.right - 6)
 }
 
-/// 「常用文件」胶囊（排在排序胶囊右侧）
+/// 「常用类型」胶囊（排在排序胶囊右侧）
 unsafe fn sr_type_chip_rect(dc: HDC, st: &State) -> RECT {
     let chips = sr_chip_rects(dc, st);
     let x = chips.last().map(|(r, _)| r.right + 6).unwrap_or(sr_chips_rect().left);
@@ -35804,7 +35880,6 @@ fn search_index_boot() {
                 let (fresh, _st) = unsafe { idx_build_all() };
                 store_install_heap(fresh);
                 SR_BUILDING.store(false, Ordering::SeqCst);
-                body_build_all(None);
             }
             SR_LOADING.store(false, Ordering::SeqCst);
             let has = IDX_CHANGED.lock().map(|v| !v.is_empty()).unwrap_or(false);
@@ -35870,12 +35945,9 @@ fn search_index_boot() {
             });
         }
         idx_watch_start();
-        // 正文索引：有就直接用；只有缺失/为空才全量建
-        let loaded = body_load();
-        let empty = BODY_DOCS.lock().map(|g| g.is_empty()).unwrap_or(true);
-        if loaded.is_none() || empty {
-            body_build_all(None);
-        }
+        // 正文索引：只装载已落盘的。没有就先空着，等用户某次「名字命中不够」
+        // 才由 sr_apply 触发一次懒建（后台 + 限额 5000），冷启动绝不等它。
+        let _ = body_load();
         // 上次没落盘的变更：只补扫这些目录（通常几十个）
         idx_dirty_replay();
         SR_LOADING.store(false, Ordering::SeqCst);
@@ -36028,10 +36100,18 @@ unsafe fn sr_rows_fill(st: &mut State) {
 
 unsafe fn sr_apply(st: &mut State) {
     let q = st.sr_q.trim().to_string();
+    // 同签名重搜（正文补搜 240ms / 索引同步）不该把列表打回顶部：保留选中行与滚动量。
+    // 只有查询或筛选条件真变了才归零。
+    let key = format!("{}|{:?}|{}/{}/{}", q, st.sr_types, st.sr_ftime, st.sr_fsize, st.sr_fscope);
+    let keep = key == st.sr_applied_key;
+    let (old_sel, old_scroll) = (st.sr_sel, st.sr_scroll);
+    st.sr_applied_key = key;
     st.sr_hits = Vec::new();
     st.sr_rows.clear();
-    st.sr_sel = 0;
-    st.sr_scroll = 0;
+    if !keep {
+        st.sr_sel = 0;
+        st.sr_scroll = 0;
+    }
     if q.is_empty() {
         st.sr_note.clear();
         return;
@@ -36040,22 +36120,35 @@ unsafe fn sr_apply(st: &mut State) {
     let lim = if sr_filter_n(st) > 0 || !st.sr_types.is_empty() { SR_LIMIT * 4 } else { SR_LIMIT };
     let mut hits = idx_search_store(&q, lim, unix_now() as u32);
     // 正文命中（名字没搜到、但内容里有的文档）
-    if st.sr_body_ok && BODY_READY.load(Ordering::Relaxed) && q.chars().count() >= 2 && hits.len() < 30 {
-        let toks: Vec<String> = q.split_whitespace().map(|t| t.to_lowercase()).collect();
-        if !toks.is_empty() {
-            let excl: std::collections::HashSet<String> =
-                hits.iter().map(|h| h.path.to_lowercase()).collect();
-            let mut bh = body_search(&toks, &excl, 60);
-            if !bh.is_empty() {
-                hits.append(&mut bh);
-                hits.sort_by(|a, b| b.score.cmp(&a.score).then(b.mtime.cmp(&a.mtime)));
-                hits.truncate(SR_LIMIT);
+    if st.sr_body_ok && q.chars().count() >= 2 && hits.len() < 30 {
+        if !BODY_READY.load(Ordering::Relaxed) {
+            // 正文索引懒建：只有真的遇到「名字命中不够」才建一次，后台低优先级 +
+            // 限额 5000 篇并落盘。文件名检索走 idx_search_store 那条路，完全不等它；
+            // 建好之前正文结果暂时缺席，但名字结果照常出。
+            if !BODY_BUILDING.load(Ordering::Relaxed) {
+                std::thread::spawn(|| {
+                    unsafe { thread_below_normal(); }
+                    body_build_all(Some(5000));
+                    unsafe { post(WM_APP_IDXSYNCED, 0, 0); }
+                });
+            }
+        } else {
+            let toks: Vec<String> = q.split_whitespace().map(|t| t.to_lowercase()).collect();
+            if !toks.is_empty() {
+                let excl: std::collections::HashSet<String> =
+                    hits.iter().map(|h| h.path.to_lowercase()).collect();
+                let mut bh = body_search(&toks, &excl, 60);
+                if !bh.is_empty() {
+                    hits.append(&mut bh);
+                    hits.sort_by(|a, b| b.score.cmp(&a.score).then(b.mtime.cmp(&a.mtime)));
+                    hits.truncate(SR_LIMIT);
+                }
             }
         }
     }
     // 类型/筛选对「名字命中 + 正文命中」统一生效（正文命中以前会漏过滤）
     if !st.sr_types.is_empty() {
-        hits.retain(|h| sr_types_ok(&h.path, &st.sr_types));
+        hits.retain(|h| sr_types_ok(&h.path, h.is_dir, &st.sr_types));
     }
     if sr_filter_n(st) > 0 {
         hits.retain(|h| sr_filter_ok(st, h));
@@ -36064,6 +36157,12 @@ unsafe fn sr_apply(st: &mut State) {
     st.sr_hits = hits;
     st.sr_note = format!("{:.0}ms", t0.elapsed().as_secs_f32() * 1000.0);
     sr_rows_fill(st);
+    // sr_rows_fill 内部会清零，这里把同签名重搜前的视口位置放回去（clamp 到新行数）
+    if keep && !st.sr_rows.is_empty() {
+        let n = st.sr_rows.len();
+        st.sr_sel = old_sel.min(n - 1);
+        st.sr_scroll = old_scroll.min(st.sr_sel);
+    }
 }
 
 unsafe fn sr_open_hit(path: &str, reveal: bool) -> bool {
@@ -36102,6 +36201,10 @@ unsafe fn sr_open_hit(path: &str, reveal: bool) -> bool {
 
 /// unix 秒 → 本地“2026-11-24”。只用于列表右端，不做时区换算（按 UTC 排就行）。
 fn sr_fmt_date(mtime: u32) -> String {
+    // 目录结果没有 mtime（search_dirs 写 0）：留空，别显示成 1970-01-01
+    if mtime == 0 {
+        return String::new();
+    }
     let days = (mtime / 86400) as i64;
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -36164,9 +36267,9 @@ unsafe fn search_draw(st: &mut State, dc: HDC) {
             BODY_PROGRESS.load(Ordering::Relaxed) / 1000,
             BODY_TOTAL.load(Ordering::Relaxed) / 1000
         )
-    } else if IDX_SYNCING.load(Ordering::Relaxed) {
-        String::from("索引：同步中…")
     } else if IDX_WATCHERS.load(Ordering::Relaxed) > 0 {
+        // 不再显示笼统的「同步中…」：脏目录补补丁是后台几秒的事，
+        // 用户看不出「在同步什么」只会焦虑。watcher 活着 = 实时，这才是稳定信息。
         String::from("索引：实时")
     } else {
         let b = idx_built_at();
@@ -36233,7 +36336,7 @@ unsafe fn search_draw(st: &mut State, dc: HDC) {
         };
         c_text(dc, &label, r, fg, st.cf_small, 1);
     }
-    // 「常用文件」：多选类型（空 = 全部）；「筛选」：时间/大小/范围
+    // 「常用类型」：多选类型（空 = 全部）；「筛选」：时间/大小/范围
     {
         let tr = sr_type_chip_rect(st.c_lo_dc, st);
         let on = !st.sr_types.is_empty();
@@ -37453,6 +37556,10 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     st.sr_comp.clear();
                     if !s.is_empty() {
                         st.sr_q.push_str(&s);
+                        // IME 提交是 push_str（不走 sr_edit_insert），必须自己把光标挪到末尾，
+                        // 否则光标停在文字最前面。
+                        st.sr_caret = sr_chars(&st.sr_q);
+                        st.sr_anchor = st.sr_caret;
                         sr_schedule_search(st, hwnd);
                         let _ = SetTimer(hwnd, TIMER_SR_BODY, 240, None);
                     }
@@ -40934,10 +41041,10 @@ fn main() {
                 dump_card_bmp(name, &dir, &st);
             }
             if std::env::var("PIPIE_SR_TYPEOPEN").is_ok() {
-                st.sr_types = vec![1];
+                st.sr_types = vec![3]; // 3 = Word（新增「程序」「文件夹」后顺延）
                 sr_rows_fill(&mut st);
                 st.sr_type_open = true;
-                st.sr_type_hover = Some(1);
+                st.sr_type_hover = Some(3);
                 st.glass_liquid = false;
                 card_render(&mut st, Card::Search);
                 dump_card_bmp("search_type_light", &dir, &st);
