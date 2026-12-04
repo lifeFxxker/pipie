@@ -14826,6 +14826,28 @@ fn est_text_w(text: &str, cjk_w: f32, lat_w: f32) -> f32 {
     text.chars().map(|c| if c as u32 > 0x2E7F { cjk_w } else { lat_w }).sum()
 }
 
+/// 把一段文字按可用宽度折成多行（按字符累加 est_text_w，标点不另算）。
+/// 只给关于页更新说明 tooltip（id=13）用 —— release notes 单行可能很长，
+/// 原来 g_text 一整段配 DT_END_ELLIPSIS，超宽就被截成「不再…」（用户 2026-12-05 报）。
+fn tip_wrap(text: &str, max_w: f32) -> Vec<String> {
+    if est_text_w(text, 12.0, 6.5) <= max_w {
+        return vec![text.to_string()];
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for c in text.chars() {
+        let cw = if c as u32 > 0x2E7F { 12.0 } else { 6.5 };
+        if !cur.is_empty() && est_text_w(&cur, 12.0, 6.5) + cw > max_w {
+            out.push(std::mem::take(&mut cur));
+        }
+        cur.push(c);
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 /// 内环自适应布局：返回 (图标环半径, 图标绘制边长)。
 ///
 /// 规则（和 `chip_layout` 同一套思路 —— 布局由「内容尺寸」反推，不由常量钉死）：
@@ -22103,15 +22125,25 @@ unsafe fn settings_draw(st: &mut State, dc: HDC) {
                 .fold(0.0f32, f32::max)
                 .ceil() as i32;
             let w = (tw + 24).clamp(120, S_W - S_M * 2 - 24);
-            let h = 16 + lines.len() as i32 * 20;
+            // id=13 的 release notes 单行可能超宽 → 按实际气泡宽折行，不让 g_text 截成「…」。
+            // 其它 tooltip 保持原样（静态短句本来就不会超宽，避免动它们的版式）。
+            let wrapped: Vec<String> = if st.tip == 13 {
+                lines.iter().flat_map(|l| tip_wrap(l, (w - 24) as f32)).collect()
+            } else {
+                lines.iter().map(|l| l.to_string()).collect()
+            };
+            let h = 16 + wrapped.len() as i32 * 20;
             let x = (ax - 14).min(S_W - 10 - w).max(8);
             let mut y = if up { (ay - h).max(8) } else { ay };
             if y + h > S_H - 10 {
                 y = (ay - h - 34).max(8); // 下面放不下就翻到上面
             }
+            // 折行后气泡可能比 670 的页高还高（6 条 + 折行 ≈ 9 行）→ 顶部对齐并裁在页内。
+            let h = h.min(S_H - 16);
             let bx = RECT { left: x, top: y, right: x + w, bottom: y + h };
             g_rrect(dc, bx, 10, mixc(pal.block, pal.paper, 0.04), None, 0);
-            for (i, l) in lines.iter().enumerate() {
+            for (i, l) in wrapped.iter().enumerate() {
+                if i as i32 * 20 + 18 > h { break; }
                 let t = y + 8 + i as i32 * 20;
                 g_text(dc, l,
                     RECT { left: x + 12, top: t, right: x + w - 12, bottom: t + 18 },
@@ -22752,6 +22784,15 @@ fn about_notes_rect(st: &State) -> RECT {
     RECT { left: S_X0, top, right: S_X1, bottom: top + n as i32 * 19 + 6 }
 }
 
+/// 关于页更新说明末尾的「?」小图标：绘制与命中共用。
+/// ⚠️ 命中必须**先于** `about_notes_rect` 判 —— 它就落在说明整行右端，
+///    原来只判 AboutNotes → `WM_MOUSEMOVE` 只认 Ctl::Tip(id) → 悬停「?」永远不出 tooltip
+///    （和交互页 act_tip_rect 踩过的是同一个坑，用户 2026-12-05 报「问号根本没效果」）。
+fn about_notes_tip_rect(st: &State) -> RECT {
+    let r = about_notes_rect(st);
+    RECT { left: r.right - 20, top: r.top + 1, right: r.right, bottom: r.top + 21 }
+}
+
 /// 关于页「位置」段标题的顶边：给下载进度条 + 更新说明整行让位。
 fn about_loc_label_y(st: &State) -> i32 {
     let nr = about_notes_rect(st);
@@ -22895,9 +22936,7 @@ unsafe fn s_paint_adv(st: &mut State, dc: HDC, pal: &Pal) {
                 RECT { left: nr.left + 4, top, right: nr.right - 26, bottom: top + 19 },
                 mixc(pal.paper, pal.ink, 0.55), st.sf_small, false);
         }
-        draw_tip_icon(st, dc, pal,
-            RECT { left: nr.right - 20, top: nr.top + 1, right: nr.right, bottom: nr.top + 21 },
-            13);
+        draw_tip_icon(st, dc, pal, about_notes_tip_rect(st), 13);
     }
 
     // ── 位置：程序 / 配置 / 日志（行尾「↗」直接打开所在目录）──
@@ -23147,6 +23186,11 @@ fn s_hit(st: &State, x: i32, y: i32) -> Ctl {
         }
         if in_rect(s_manual_btn_rect(), x, y) {
             return Ctl::ManualDownload;
+        }
+        // ⚠️「?」必须先于说明整行判（就落在 about_notes_rect 右端）——
+        //    否则被 AboutNotes 吃掉 → WM_MOUSEMOVE 只认 Ctl::Tip(id) → 悬停不出 tooltip。
+        if matches!(st.update_st, 3 | 5 | 6) && in_rect(about_notes_tip_rect(st), x, y) {
+            return Ctl::Tip(13);
         }
         if matches!(st.update_st, 3 | 5 | 6) && in_rect(about_notes_rect(st), x, y) {
             return Ctl::AboutNotes;
