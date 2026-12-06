@@ -1116,6 +1116,10 @@ struct State {
     sr_sort: u8,
     /// 排序方向：true = 降序（时间默认降序，其余默认升序）
     sr_sort_dir: bool,
+    /// 鼠标悬停的表头列（排序 id 1/2/3/4，None = 不在表头上）：只做颜色反馈
+    sr_hcol_hover: Option<u8>,
+    /// 鼠标是否压在状态栏「恢复相关度」上
+    sr_reset_hover: bool,
     /// 多选（行号，升序）
     sr_multi: Vec<usize>,
     sr_ms_anchor: Option<usize>,
@@ -1150,8 +1154,14 @@ struct State {
     pv_press: Option<(i32, i32)>,
     /// 结果行按下：(x, y, 行号) —— 松开=单击动作，移动>6px=拖出文件
     sr_press: Option<(i32, i32, usize)>,
-    /// 鼠标悬停的结果行（右侧浮出「打开目录」小按钮）
+    /// 鼠标悬停的结果行（右侧浮出「打开目录」小按钮，即时响应）
     sr_row_hover: Option<usize>,
+    /// 真正展示 tooltip 的行：hover 满 1 秒才置位（和 sr_row_hover 分开，按钮仍即时）
+    sr_tip_hover: Option<usize>,
+    /// tooltip 指向哪一列：0 名称 · 1 路径（用户 2026-12-05：只显示当前列，不要名字+路径一块弹）
+    sr_tip_col: u8,
+    /// 当前 hover 行开始的时间戳（now_s），tooltip 延迟用
+    sr_tip_since: f64,
     /// 光标是否正压在那一行的小按钮上
     sr_btn_hover: bool,
     pv_copy_hover: bool,
@@ -1169,9 +1179,15 @@ struct State {
     pv_bmp: isize,
     pv_bits: isize,
     sr_sel: usize,
+    /// 右侧滚动条：hover / 按住拖动；grab = 按下滑块那一刻光标相对滑块顶的偏移（拖动不失真）
+    sr_sb_hover: bool,
+    sr_sb_drag: bool,
+    sr_sb_grab: i32,
     sr_scroll: usize,
     sr_blink: bool,
     sr_note: String,
+    /// 截断前的真实命中总数（状态栏显示「N 项」，区别于 sr_rows.len() 的已装载数）
+    sr_total: usize,
     /// 用户从设置页删过「检索」入口 → 2（不再自动补回）
     sr_app: u8,
     /// 拖入内容"认不出宿主"→ 内环要新建的幽灵磁贴（半透明，丢上去才建）。
@@ -1698,9 +1714,14 @@ struct State {
     c_hi_bits: *mut u8,
     c_hi_dc: HDC,
     c_hi_bmp: HBITMAP,
+    /// 已分配画布尺寸（换卡切尺寸时据此重建，避免错位）
+    c_hi_w: i32,
+    c_hi_h: i32,
     c_lo_bits: *mut u8,
     c_lo_dc: HDC,
     c_lo_bmp: HBITMAP,
+    c_lo_w: i32,
+    c_lo_h: i32,
     /// 缩略图缓存（见 `ClipThumb`）。
     /// ⚠️ 只存**当前页**用到的：翻页时整批释放（60 张全缓存 = 24MB 常驻，不能那么干）。
     cl_thumbs: Vec<ClipThumb>,
@@ -1780,6 +1801,8 @@ impl State {
             sr_rows: Vec::new(),
             sr_sort: 0,
             sr_sort_dir: false,
+            sr_hcol_hover: None,
+            sr_reset_hover: false,
             sr_multi: Vec::new(),
             sr_ms_anchor: None,
             sr_dir_open: None,
@@ -1802,6 +1825,9 @@ impl State {
             pv_press: None,
             sr_press: None,
             sr_row_hover: None,
+            sr_tip_hover: None,
+            sr_tip_col: 0,
+            sr_tip_since: 0.0,
             sr_btn_hover: false,
             pv_copy_hover: false,
             pv_bg: Vec::new(),
@@ -1818,9 +1844,13 @@ impl State {
             pv_bmp: 0,
             pv_bits: 0,
             sr_sel: 0,
+            sr_sb_hover: false,
+            sr_sb_drag: false,
+            sr_sb_grab: 0,
             sr_scroll: 0,
             sr_blink: true,
             sr_note: String::new(),
+            sr_total: 0,
             sr_app: 0,
             chip_ghost_a: 0.0,
             drop_ghost: None,
@@ -2054,9 +2084,13 @@ impl State {
             c_hi_bits: ptr::null_mut(),
             c_hi_dc: HDC(ptr::null_mut()),
             c_hi_bmp: HBITMAP(ptr::null_mut()),
+            c_hi_w: 0,
+            c_hi_h: 0,
             c_lo_bits: ptr::null_mut(),
             c_lo_dc: HDC(ptr::null_mut()),
             c_lo_bmp: HBITMAP(ptr::null_mut()),
+            c_lo_w: 0,
+            c_lo_h: 0,
             card_scale_mode: 0,
             card_bg: Vec::new(),
             card_bg_hi_bits: ptr::null_mut(),
@@ -4657,6 +4691,14 @@ fn blur_glass_rect(src: &[u8], w: usize, h: usize) -> Vec<u8> {
 }
 
 fn blur_glass_sq(src: &[u8], cw: usize) -> Vec<u8> {
+    // ⚠️⚠️ 防御：这个函数按 `cw×cw` 算索引。调用方若传了**非方形**缓冲
+    //    （如检索卡 764×564），下面 `src[o+2]` 会越界 panic → abort 0xC0000409，
+    //    整个进程消失（2026-12-05 用户「点检索卡死几秒然后没了」）。
+    //    缓冲不够方图时直接转非方形版，绝不越界。
+    if src.len() < cw * cw * 4 {
+        let h = (src.len() / (cw * 4).max(1)).max(1);
+        return blur_glass_rect(src, cw, h);
+    }
     let dw = cw / GLASS_DN;
     let mut small: Vec<[f32; 3]> = vec![[0.0; 3]; dw * dw];
     // ① 降采样（盒式均值）
@@ -18850,10 +18892,9 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 23 => st.sr_fscope as usize,
                 24 => sr_filter_n(st),
                 25 => st.sr_fopen as usize,
-                30..=34 => {
-                    // 第 (w-30) 颗排序胶囊的中心（x | y<<16）
-                    let chips = unsafe { sr_chip_rects(st.c_lo_dc, st) };
-                    match chips.get((w.0 as u32 - 30) as usize) {
+                30..=33 => {
+                    // 第 (w-30) 个表头的中心（x | y<<16）：排序改成点表头后，测试用它点头部
+                    match sr_header_rects().get((w.0 as u32 - 30) as usize) {
                         Some((r, _)) => (((((r.top + r.bottom) / 2) as usize) << 16)
                             | (((r.left + r.right) / 2) as usize & 0xFFFF)) as usize,
                         None => 0,
@@ -18873,6 +18914,14 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 }
                 37 => st.sr_sort as usize,
                 38 => st.sr_sort_dir as usize,
+                39 => {
+                    // 状态栏「恢复相关度」按钮中心（x | y<<16）；排序=相关度时没有 = 0
+                    match unsafe { sr_status_segs(st.c_lo_dc, st).3 } {
+                        Some(r) => (((((r.top + r.bottom) / 2) as usize) << 16)
+                            | (((r.left + r.right) / 2) as usize & 0xFFFF)) as usize,
+                        None => 0,
+                    }
+                }
                 42 => st
                     .sr_note
                     .trim_end_matches("ms")
@@ -25856,6 +25905,19 @@ const CL_W: i32 = 480;
 const CL_H: i32 = 480;
 const CL_WW: i32 = CL_W + S_M * 2;
 const CL_HH: i32 = CL_H + S_M * 2;
+/// 检索卡独立尺寸（2026-12-05 方案 A：480² 太小 → 720×520，展示区更大）。
+/// 便签/剪贴板仍是 480²；三张卡互斥显示，靠 `CARD_KIND` 切换画布与窗口尺寸。
+const SR_CARD_W: i32 = 720;
+const SR_CARD_H: i32 = 520;
+/// 当前卡片：0 = 便签/剪贴板（480²），1 = 检索（720×520）。
+/// ⚠️ 必须在 open_* / 离屏 search dump 前设好：`card_win_w/h` 全跟着它走。
+static CARD_KIND: AtomicU8 = AtomicU8::new(0);
+fn card_logic_w() -> i32 {
+    if CARD_KIND.load(Ordering::Relaxed) == 1 { SR_CARD_W } else { CL_W }
+}
+fn card_logic_h() -> i32 {
+    if CARD_KIND.load(Ordering::Relaxed) == 1 { SR_CARD_H } else { CL_H }
+}
 
 /// 卡片缩放（1.0 = 480 逻辑像素）。默认跟随系统 DPI；外观页可手动 100/125/150%。
 /// 窗口 / 画布 / 字体都按它放大（绘制走 world transform，布局与命中仍是逻辑坐标）。
@@ -25871,12 +25933,12 @@ fn set_card_scale(v: f32) {
 fn card_px(v: i32) -> i32 {
     (v as f32 * card_scale()).round() as i32
 }
-/// 卡片窗口（含投影留白）的物理尺寸
-fn card_win_w() -> i32 { card_px(CL_WW) }
-fn card_win_h() -> i32 { card_px(CL_HH) }
+/// 卡片窗口（含投影留白）的物理尺寸。按 `CARD_KIND` 切 480² / 检索 720×520。
+fn card_win_w() -> i32 { card_px(card_logic_w() + S_M * 2) }
+fn card_win_h() -> i32 { card_px(card_logic_h() + S_M * 2) }
 /// hi 超采样画布尺寸
-fn card_hi_w() -> i32 { (CL_WW as f32 * SS as f32 * card_scale()).round() as i32 }
-fn card_hi_h() -> i32 { (CL_HH as f32 * SS as f32 * card_scale()).round() as i32 }
+fn card_hi_w() -> i32 { ((card_logic_w() + S_M * 2) as f32 * SS as f32 * card_scale()).round() as i32 }
+fn card_hi_h() -> i32 { ((card_logic_h() + S_M * 2) as f32 * SS as f32 * card_scale()).round() as i32 }
 /// 窗口物理坐标 → 卡片内逻辑坐标（先除缩放，再减投影留白）
 fn card_local(px: i32) -> i32 {
     (px as f32 / card_scale()).round() as i32 - S_M
@@ -27667,17 +27729,35 @@ unsafe fn ensure_clip_fonts(st: &mut State) {
 
 unsafe fn ensure_clip_surfaces(st: &mut State) {
     ensure_clip_fonts(st);
-    if st.c_hi_dc.0.is_null() {
-        let (b, d, m) = make_dib(card_hi_w(), card_hi_h());
+    // 三张卡共用画布但尺寸不同（检索 720×520 / 其余 480²）。
+    // 切卡后若尺寸不符就整体重建，否则 hi/lo 与卡片窗口尺寸错位 → 拉伸/裁切。
+    let (hi_w, hi_h) = (card_hi_w(), card_hi_h());
+    let (lo_w, lo_h) = (card_win_w(), card_win_h());
+    let hi_bad = st.c_hi_dc.0.is_null() || st.c_hi_w != hi_w || st.c_hi_h != hi_h;
+    let lo_bad = st.c_lo_dc.0.is_null() || st.c_lo_w != lo_w || st.c_lo_h != lo_h;
+    if hi_bad {
+        if !st.c_hi_dc.0.is_null() {
+            let _ = DeleteDC(st.c_hi_dc);
+            let _ = DeleteObject(HGDIOBJ(st.c_hi_bmp.0));
+        }
+        let (b, d, m) = make_dib(hi_w, hi_h);
         st.c_hi_bits = b;
         st.c_hi_dc = d;
         st.c_hi_bmp = m;
+        st.c_hi_w = hi_w;
+        st.c_hi_h = hi_h;
     }
-    if st.c_lo_dc.0.is_null() {
-        let (b, d, m) = make_dib(card_win_w(), card_win_h());
+    if lo_bad {
+        if !st.c_lo_dc.0.is_null() {
+            let _ = DeleteDC(st.c_lo_dc);
+            let _ = DeleteObject(HGDIOBJ(st.c_lo_bmp.0));
+        }
+        let (b, d, m) = make_dib(lo_w, lo_h);
         st.c_lo_bits = b;
         st.c_lo_dc = d;
         st.c_lo_bmp = m;
+        st.c_lo_w = lo_w;
+        st.c_lo_h = lo_h;
     }
 }
 
@@ -28063,7 +28143,10 @@ unsafe fn clip_snap_bg(st: &mut State, x: i32, y: i32) {
         clip_log(&format!("snap_bg black #{nb}（抓出来全黑）"));
         return;
     }
-    let mut bg = blur_glass_sq(&raw, card_win_w() as usize);
+    // ⚠️⚠️ 必须走非方形版：检索卡是 720×520，窗口 764×564。用 `blur_glass_sq`
+    //    会按 764×764 越界读 raw（len=764*564*4）→ panic → abort 0xC0000409，
+    //    表现就是「点检索卡死几秒然后程序消失」（2026-12-05 用户报）。
+    let mut bg = blur_glass_rect(&raw, card_win_w() as usize, card_win_h() as usize);
     clip_frost_tint(st, &mut bg);
     let ms = t0.elapsed().as_millis();
     if ms > CAP_SLOW_MS {
@@ -28191,7 +28274,7 @@ unsafe fn card_render(st: &mut State, card: Card) {
     let gmode = SetGraphicsMode(st.c_hi_dc, GRAPHICS_MODE(2)); // 返回 i32（旧模式）
     let _ = SetWorldTransform(st.c_hi_dc, &mut xf);
     if st.card_bg_hi_dc.0.is_null() {
-        g_fill(st.c_hi_dc, RECT { left: -S_M, top: -S_M, right: CL_W + S_M, bottom: CL_H + S_M }, pal.paper);
+        g_fill(st.c_hi_dc, RECT { left: -S_M, top: -S_M, right: card_logic_w() + S_M, bottom: card_logic_h() + S_M }, pal.paper);
     }
     let d_fill = t_fill.elapsed().as_secs_f32() * 1000.0;
     let t_draw = std::time::Instant::now();
@@ -28228,10 +28311,14 @@ unsafe fn card_render(st: &mut State, card: Card) {
     }
 
     // 后处理在 lo 像素上做：几何全部乘回 cs
-    let hw = CL_W as f32 * 0.5 * cs;
-    let hh = CL_H as f32 * 0.5 * cs;
-    let ccx = (S_M as f32 + CL_W as f32 * 0.5) * cs;
-    let ccy = (S_M as f32 + CL_H as f32 * 0.5) * cs;
+    // ⚠️ 卡片逻辑宽高按当前卡取：检索卡 720×520，便签/剪贴板 480²。
+    //    写死 CL_W/CL_H 会把检索卡右侧裁成透明（2026-12-05 踩过）。
+    let cw = card_logic_w() as f32;
+    let ch = card_logic_h() as f32;
+    let hw = cw * 0.5 * cs;
+    let hh = ch * 0.5 * cs;
+    let ccx = (S_M as f32 + cw * 0.5) * cs;
+    let ccy = (S_M as f32 + ch * 0.5) * cs;
     let (sh_dy, sh_blur, sh_a) = (8.0f32 * cs, 14.0f32 * cs, 0.26f32);
     let shc = [SHADOW.2 as f32, SHADOW.1 as f32, SHADOW.0 as f32];
     // 内部快路：离边缘比圆角半径还远的点**一定**不透明，直接写 255 跳过 SDF。
@@ -28562,6 +28649,7 @@ unsafe fn open_clip(st: &mut State) {
     }
     // 记住呼出前的前台窗口：写回后要把焦点还回去（保守版的整个意义就在这）
     CLIP_PREV_FG.store(GetForegroundWindow().0 as isize, Ordering::SeqCst);
+    CARD_KIND.store(0, Ordering::Relaxed); // 剪贴板卡：480²
     st.cl_shown = true;
     // ⚠️ 必须在 ShowWindow 之前设：ShowWindow 会同步送 WM_ACTIVATE(WA_INACTIVE)，
     //    若此时 cl_fg0 还是**上一次**的时间，age 立刻 > CARD_FG_KEEP → 新卡刚显示就被收掉。
@@ -28772,7 +28860,7 @@ unsafe fn clip_dump(dir: &str, st: &mut State) {
                 raw[o + 3] = 255;
             }
         }
-        let mut bg = blur_glass_sq(&raw, cw);
+        let mut bg = blur_glass_rect(&raw, cw, ch);
         clip_frost_tint(st, &mut bg);
         st.card_bg = bg;
         card_bg_hi_build(st);
@@ -28901,7 +28989,7 @@ fn main() { println!(\"hi\"); }
                 raw[o + 3] = 255;
             }
         }
-        let mut bg = blur_glass_sq(&raw, cw);
+        let mut bg = blur_glass_rect(&raw, cw, ch);
         st.glass_liquid = true;
         clip_frost_tint(st, &mut bg);
         st.card_bg = bg;
@@ -31787,6 +31875,7 @@ unsafe fn open_note(st: &mut State) {
     }
     close_clip(st); // 两张卡互斥：同一个画布、同一把焦点
     let hwnd = HWND(h as *mut c_void);
+    CARD_KIND.store(0, Ordering::Relaxed); // 便签卡：480²
     st.nt_shown = true;
     // ⚠️ 同上：ShowWindow 同步送 WM_ACTIVATE，时间戳必须在这之前就更新
     st.nt_fg0 = now_s();
@@ -33790,7 +33879,10 @@ pub fn idx_search_store(query: &str, limit: usize, now: u32) -> Vec<FileHit> {
     if toks.is_empty() {
         return Vec::new();
     }
-    let cap = (limit.saturating_mul(8)).max(400);
+    // 候选闸门：不限展示条数，但要防「搜单个字母命中几十万条」把排序拖死。
+    // 固定 6000 候选（原 limit*8，limit=60 时只有 480）——覆盖 SR_LIMIT=4000 还有余量，
+    // 且和展示上限解耦：用户滚到底看到多少条，不再被这个内部闸门砍。
+    let cap = 6000usize.max(limit);
     let mut hits: Vec<FileHit> = Vec::new();
     {
         let gb = SR_BASE.lock().unwrap_or_else(|e| e.into_inner());
@@ -35218,8 +35310,10 @@ fn search_entries<V: IdxView + ?Sized>(
     cap: usize,
     hits: &mut Vec<FileHit>,
 ) {
-    let start = hits.len();
-    let mut dcache: Vec<(u32, bool)> = vec![(u32::MAX, false); toks.len()];
+    // 路径命中不收（用户 2026-12-06：搜「11」不该出 11.8.6.10973 目录下的几千个文件，
+    // 也不该出「路径带 11 的文件」——名字带 11 的目录自己会命中一条，文件各凭文件名）。
+    // Everything 的 Match path 默认也是关的。
+    let mut strong_n = 0usize;
     for i in 0..v.n() {
         if !v.live(i) {
             continue;
@@ -35252,20 +35346,8 @@ fn search_entries<V: IdxView + ?Sized>(
                     if sp > 0 {
                         score += sp;
                     } else {
-                        let d = v.dir_id(i);
-                        let ok_dir = if dcache[ti].0 == d {
-                            dcache[ti].1
-                        } else {
-                            let r = mem_find_lc(v.dir_lc(d as usize), t).is_some();
-                            dcache[ti] = (d, r);
-                            r
-                        };
-                        if ok_dir {
-                            score += 8;
-                        } else {
-                            all = false;
-                            break;
-                        }
+                        all = false;
+                        break;
                     }
                 }
             }
@@ -35286,6 +35368,7 @@ fn search_entries<V: IdxView + ?Sized>(
         if v.is_dir(i) {
             score -= 10;
         }
+        strong_n += 1;
         hits.push(FileHit {
             score,
             path: v.path_of(i),
@@ -35295,7 +35378,7 @@ fn search_entries<V: IdxView + ?Sized>(
             is_dir: v.is_dir(i),
             snippet: None,
         });
-        if hits.len() - start >= cap {
+        if strong_n >= cap {
             break;
         }
     }
@@ -35308,7 +35391,7 @@ fn search_dirs<V: IdxView + ?Sized>(
     budget: usize,
     hits: &mut Vec<FileHit>,
 ) {
-    let start = hits.len();
+    let mut strong_n = 0usize;
     // 目录不进文件条目（idx_walk 只 push 文件），所以拼音只能在这里补：
     // 每个目录只转一次键，多个 token 复用，且只在原名/全路径都没命中时才转。
     let mut py_cache: Vec<Option<(String, String)>> = vec![None; v.ndirs()];
@@ -35354,9 +35437,8 @@ fn search_dirs<V: IdxView + ?Sized>(
                     }
                     if sp > 0 {
                         score += sp;
-                    } else if mem_find_lc(full_lc, t).is_some() {
-                        score += 8;
                     } else {
+                        // 目录同理：只在**目录名**（leaf）里找，全路径命中不收
                         all = false;
                         break;
                     }
@@ -35368,6 +35450,7 @@ fn search_dirs<V: IdxView + ?Sized>(
         }
         let full = String::from_utf8_lossy(v.dir_path(d)).to_string();
         let leaf = full.rsplit('\\').next().unwrap_or(full.as_str()).to_string();
+        strong_n += 1;
         hits.push(FileHit {
             score: score - 10,
             path: full,
@@ -35377,7 +35460,7 @@ fn search_dirs<V: IdxView + ?Sized>(
             is_dir: true,
             snippet: None,
         });
-        if hits.len() - start >= budget {
+        if strong_n >= budget {
             break;
         }
     }
@@ -35468,26 +35551,39 @@ const TIMER_SR_BLINK: usize = 11;
 const TIMER_SR_FG: usize = 12;
 const TIMER_SR_BODY: usize = 14;
 const TIMER_SR_SEARCH: usize = 15;
+/// 结果行 hover 满 1 秒才出全路径气泡：120ms 轮询，够了
+const TIMER_SR_TIP: usize = 16;
+const SR_TIP_DELAY_S: f64 = 1.0;
 
-const SR_ROW_H: i32 = 44;
-const SR_ROWS: usize = 8;
-const SR_LIMIT: usize = 60;
+/// 行高：B 方案（Everything 式四列紧凑表格）单行 22px。
+/// 原 A 方案是 44px 两行式（名字 + 路径），一屏只能看 8-9 行；紧凑表格一屏 16 行。
+const SR_ROW_H: i32 = 22;
+/// 列头高（名称 / 路径 / 大小 / 修改时间），画在列表顶部，滚动时不跟着走
+const SR_COLHEAD_H: i32 = 18;
+/// PgUp/PgDn 翻页步长：列表可用高 352 / 22 ≈ 16 行
+const SR_ROWS: usize = 16;
+/// 结果展示上限：60 → 200 → 4000 → 50000（2026-12-05 用户「everything 也不限制」）。
+/// 索引约 50-100 万条；50000 覆盖一切日常查询，等于不限制。列表是虚拟列表，
+/// 一次只画可视 ~9 行，展示条数不增加绘制成本。候选闸门 `idx_search_store` 随 limit 放大。
+const SR_LIMIT: usize = 50000;
 
 fn sr_sheet() -> RECT {
     RECT {
         left: CL_PAD,
         top: CL_PAD + 4,
-        right: CL_W - CL_PAD,
-        bottom: CL_H - CL_PAD,
+        right: SR_CARD_W - CL_PAD,
+        bottom: SR_CARD_H - CL_PAD,
     }
 }
 /// 排序/聚合方式：0 相关度（默认）· 1 时间倒序 · 2 目录聚合
 const SR_SORT_NAMES: [&str; 5] = ["相关度", "时间", "名称", "大小", "路径"];
+/// 表头列名（点表头排序）。时间列在表头里叫全名，排序标签里用简称。
+const SR_HEADER_NAMES: [&str; 5] = ["相关度", "修改时间", "名称", "大小", "路径"];
 
 /// 「常用类型」筛选：0 = 全部；名字会显示在下拉里。
 /// 2 = 文件夹（没有扩展名，单列一条按 is_dir 判断）。
 const SR_T_FOLDER: u8 = 2;
-const SR_TYPES: [(&str, &[&str]); 12] = [
+const SR_TYPES: [(&str, &[&str]); 15] = [
     ("全部", &[]),
     ("程序", &["exe", "msi", "app", "lnk"]),
     ("文件夹", &[]),
@@ -35507,6 +35603,10 @@ const SR_TYPES: [(&str, &[&str]); 12] = [
     ),
     ("压缩包", &["zip", "rar", "7z", "tar", "gz", "tgz"]),
     ("音视频", &["mp3", "wav", "flac", "m4a", "aac", "mp4", "mkv", "avi", "mov", "wmv", "webm"]),
+    // 追加组放组尾：现有下标（文件夹=2 等）被探针/测试引用，不许挪
+    ("JSON", &["json", "jsonc", "json5"]),
+    ("字体", &["ttf", "otf", "woff", "woff2", "fon"]),
+    ("电子书", &["epub", "mobi", "azw3", "pdf"]),
 ];
 
 fn sr_type_ok(path: &str, is_dir: bool, t: u8) -> bool {
@@ -35695,20 +35795,19 @@ unsafe fn sr_caret_x(st: &State, idx: usize) -> i32 {
     (ir.left + 14 + s_text_w(st.c_lo_dc, &prefix, st.cf_note)).min(ir.right - 6)
 }
 
-/// 「常用类型」胶囊（排在排序胶囊右侧）
-unsafe fn sr_type_chip_rect(dc: HDC, st: &State) -> RECT {
-    let chips = sr_chip_rects(dc, st);
-    let x = chips.last().map(|(r, _)| r.right + 6).unwrap_or(sr_chips_rect().left);
-    let w = s_text_w(dc, &sr_types_label(&st.sr_types), st.cf_small) + 20;
-    RECT { left: x, top: sr_chips_rect().top, right: x + w, bottom: sr_chips_rect().bottom }
-}
-
-/// 「筛选」胶囊（排在类型胶囊右侧）
+/// 「筛选」胶囊：贴搜索框这一行的最右端
 unsafe fn sr_filter_chip_rect(dc: HDC, st: &State) -> RECT {
-    let tr = sr_type_chip_rect(dc, st);
+    let c = sr_chips_rect();
     // 宽度按「筛选 3」预留：生效后胶囊/面板都不位移，避免鼠标下的面板跳走
     let w = s_text_w(dc, "筛选 3", st.cf_small) + 20;
-    RECT { left: tr.right + 6, top: tr.top, right: tr.right + 6 + w, bottom: tr.bottom }
+    RECT { left: c.right - w, top: c.top, right: c.right, bottom: c.bottom }
+}
+
+/// 「常用类型」胶囊（排在筛选胶囊左侧）
+unsafe fn sr_type_chip_rect(dc: HDC, st: &State) -> RECT {
+    let fr = sr_filter_chip_rect(dc, st);
+    let w = s_text_w(dc, &sr_types_label(&st.sr_types), st.cf_small) + 20;
+    RECT { left: fr.left - 6 - w, top: fr.top, right: fr.left - 6, bottom: fr.bottom }
 }
 
 /// 「胶囊 + 缝隙 + 面板」的整块热区：鼠标从胶囊移向面板的 6px 缝里不能判成离开
@@ -35793,13 +35892,102 @@ fn sr_input_rect() -> RECT {
     // 用户 2026-11-27：搜索框没必要占满整行
     RECT { left: s.left + 12, top: s.top + 8, right: s.left + 12 + 250, bottom: s.top + 46 }
 }
+/// 「常用类型 / 筛选」两颗胶囊：和搜索框同一行、靠右端。
+/// 排序胶囊整排删掉了（用户 2026-12-05：直接点表头排序），这排省下的 30px 全给列表。
 fn sr_chips_rect() -> RECT {
     let s = sr_sheet();
-    RECT { left: s.left + 12, top: s.top + 54, right: s.right - 12, bottom: s.top + 76 }
+    RECT { left: s.left + 12, top: s.top + 16, right: s.right - 12, bottom: s.top + 38 }
 }
+/// 底部状态栏高（显示「N 项」，像 Everything 的结果总数）
+const SR_STATUS_H: i32 = 22;
 fn sr_list_rect() -> RECT {
     let s = sr_sheet();
-    RECT { left: s.left + 8, top: s.top + 84, right: s.right - 8, bottom: s.bottom - 8 }
+    // 顶部：搜索框（top+8..top+46）下面直接接列表；底部给状态栏留位
+    RECT { left: s.left + 8, top: s.top + 56, right: s.right - 8, bottom: s.bottom - 8 - SR_STATUS_H }
+}
+/// 结果行的起始 y：列表顶 + 列头高（列头不随滚动移动）
+fn sr_rows_top() -> i32 {
+    sr_list_rect().top + SR_COLHEAD_H
+}
+/// B 方案表格的列矩形：名称 / 路径 / 大小 / 修改时间 / 操作（hover 才浮出「打开目录」）。
+/// 名称定宽（配合中间省略保扩展名），路径吃掉剩余宽度，大小与时间右对齐。
+/// ⚠️「操作」列是常驻预留的：hover 按钮**不再压在大小/时间上**（用户 2026-12-05：
+///    「打开目录展示的时候为什么大小也不展示了」），所以宽度必须提前扣掉。
+fn sr_cols(r: RECT) -> (RECT, RECT, RECT, RECT, RECT) {
+    let pad = 10;
+    let gap = 8;
+    let act_w = 56;
+    let date_w = 84;
+    let size_w = 56;
+    let name_w = 210;
+    let right = r.right - pad;
+    let act_r = RECT { left: right - act_w, top: r.top, right, bottom: r.bottom };
+    let date_r = RECT { left: act_r.left - gap - date_w, top: r.top, right: act_r.left - gap, bottom: r.bottom };
+    let size_r = RECT { left: date_r.left - gap - size_w, top: r.top, right: date_r.left - gap, bottom: r.bottom };
+    let name_r = RECT { left: r.left + pad, top: r.top, right: r.left + pad + name_w, bottom: r.bottom };
+    let path_r = RECT { left: name_r.right + gap, top: r.top, right: size_r.left - gap, bottom: r.bottom };
+    (name_r, path_r, size_r, date_r, act_r)
+}
+/// 表头可点区域：列 → 排序 id（1 时间 / 2 名称 / 3 大小 / 4 路径）。
+/// 用户 2026-12-05：不再单做一排排序胶囊，直接点表头排序（Everything 那样）。
+fn sr_header_rects() -> Vec<(RECT, u8)> {
+    let lr = sr_list_rect();
+    let hr = RECT { left: lr.left, top: lr.top, right: lr.right, bottom: lr.top + SR_COLHEAD_H };
+    let (nr, pr, szr, dr, _) = sr_cols(hr);
+    vec![(nr, 2), (pr, 4), (szr, 3), (dr, 1)]
+}
+/// 鼠标横坐标落在哪一列：0 名称 · 1 路径 · 2 其它（大小/时间/按钮区，不出气泡）
+fn sr_hover_col(st: &State, x: i32, i: usize) -> u8 {
+    if let Some(r) = sr_row_rect_at(st, i) {
+        let (nr, pr, _, _, _) = sr_cols(r);
+        if x >= nr.left && x <= nr.right {
+            return 0;
+        }
+        if x >= pr.left && x <= pr.right {
+            return 1;
+        }
+    }
+    2
+}
+/// 该行某列要显示的文字（和绘制用同一口径，保证「量宽度」和「画什么」一致）
+fn sr_col_text(st: &State, i: usize, col: u8) -> String {
+    let row = match st.sr_rows.get(i) {
+        Some(r) => r,
+        None => return String::new(),
+    };
+    match col {
+        0 => row.name.clone(),
+        1 => row
+            .snippet
+            .clone()
+            .unwrap_or_else(|| row.sub.clone()),
+        _ => String::new(),
+    }
+}
+/// 该行某列是否真的显示不开。能完整显示就不该出气泡（用户 2026-12-05 明确要求）。
+unsafe fn sr_col_truncated(st: &State, i: usize, col: u8) -> bool {
+    let row = match st.sr_rows.get(i) {
+        Some(r) => r,
+        None => return false,
+    };
+    let r = match sr_row_rect_at(st, i) {
+        Some(r) => r,
+        None => return false,
+    };
+    let (nr, pr, _, _, _) = sr_cols(r);
+    let text = sr_col_text(st, i, col);
+    if text.is_empty() {
+        return false;
+    }
+    match col {
+        0 => {
+            // 目录头/展开文件的名字左侧有缩进，可用宽度要扣掉
+            let indent = if row.kind == 1 || row.kind == 2 { 16 } else { 0 };
+            s_text_w(st.c_lo_dc, &text, st.cf_tile) > nr.right - nr.left - indent
+        }
+        1 => s_text_w(st.c_lo_dc, &text, st.cf_small) > pr.right - pr.left,
+        _ => false,
+    }
 }
 /// 命中片段：把每个 token 在文本里的出现位置并成不重叠区间（ASCII 大小写不敏感）
 fn hl_spans(text: &str, toks: &[String]) -> Vec<(usize, usize)> {
@@ -35834,6 +36022,84 @@ fn hl_spans(text: &str, toks: &[String]) -> Vec<(usize, usize)> {
         out.push((a, b));
     }
     out
+}
+
+/// 按卡片真实字体宽度把长文本折成多行（c_lo_dc 量宽，逻辑坐标；和 c_text_hl 同一套口径）。
+/// 只用于 hover 气泡：路径可能很长，不折行会像列表一样被 DT_END_ELLIPSIS 截掉。
+unsafe fn sr_wrap(dc: HDC, text: &str, max_w: i32, font: HFONT) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    if s_text_w(dc, text, font) <= max_w {
+        return vec![text.to_string()];
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for c in text.chars() {
+        let mut trial = cur.clone();
+        trial.push(c);
+        if !cur.is_empty() && s_text_w(dc, &trial, font) > max_w {
+            out.push(cur);
+            cur = c.to_string();
+        } else {
+            cur = trial;
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// 文件名中间省略：保留开头 + `…` + 结尾扩展名，保证一眼能看出文件类型。
+/// 原来走 `DT_END_ELLIPSIS` 尾部截断，长哈希名把 `.exe/.doc` 全截没了（用户 2026-12-05 报）。
+/// 用 `s_text_w` 按真实字体量宽（名义 px ≠ 实际 px），中文按字符逐段累加。
+unsafe fn sr_mid_ellipsis(dc: HDC, text: &str, max_w: i32, font: HFONT) -> String {
+    if s_text_w(dc, text, font) <= max_w {
+        return text.to_string();
+    }
+    // 尾巴 = 最后一个 '.' 起（含点），限制长度避免把无扩展名的长串整段当尾巴
+    let tail = match text.rfind('.') {
+        Some(p) if p > 0 && p + 1 < text.len() && text.len() - p <= 9 => &text[p..],
+        _ => "",
+    };
+    let ell = "…";
+    let ell_w = s_text_w(dc, ell, font);
+    let tail_w = s_text_w(dc, tail, font);
+    let budget = (max_w - ell_w - tail_w).max(0);
+    let head_src = &text[..text.len() - tail.len()];
+    let mut head = String::new();
+    let mut w = 0;
+    for c in head_src.chars() {
+        let cw = s_text_w(dc, &c.to_string(), font);
+        if w + cw > budget {
+            break;
+        }
+        head.push(c);
+        w += cw;
+    }
+    format!("{}{}{}", head, ell, tail)
+}
+
+/// 尾省略到 max_w 内（加 …）。c_text_hl 是分段量宽直绘，**不吃 DT_END_ELLIPSIS**：
+/// 超宽的路径/片段会整段画出列外压到大小/时间列上（用户 2026-12-05 报）。
+/// 所以高亮前先把原文截到列宽内，再让 hl_spans 在截完的串上算命中区间。
+unsafe fn sr_fit_tail(dc: HDC, text: &str, max_w: i32, font: HFONT) -> String {
+    if s_text_w(dc, text, font) <= max_w {
+        return text.to_string();
+    }
+    let ell = "…";
+    let mut w = s_text_w(dc, ell, font);
+    let mut out = String::new();
+    for c in text.chars() {
+        let cw = s_text_w(dc, &c.to_string(), font);
+        if w + cw > max_w {
+            break;
+        }
+        w += cw;
+        out.push(c);
+    }
+    format!("{}{}", out, ell)
 }
 
 /// 带命中高亮的单行文字（左对齐；命中段垫一点底色）
@@ -35882,20 +36148,6 @@ unsafe fn c_text_hl(
     if pos < text.len() {
         c_text(dc, &text[pos..], RECT { left: x, top: r.top, right: r.right, bottom: r.bottom }, color, font, 0);
     }
-}
-
-/// 三颗排序胶囊的矩形（按文字宽度排，左对齐）
-unsafe fn sr_chip_rects(dc: HDC, st: &State) -> Vec<(RECT, u8)> {
-    let r = sr_chips_rect();
-    let mut x = r.left;
-    let mut out = Vec::with_capacity(SR_SORT_NAMES.len());
-    for (i, name) in SR_SORT_NAMES.iter().enumerate() {
-        let active = st.sr_sort == i as u8;
-        let w = s_text_w(dc, name, st.cf_small) + if active { 34 } else { 20 };
-        out.push((RECT { left: x, top: r.top, right: x + w, bottom: r.bottom }, i as u8));
-        x += w + 6;
-    }
-    out
 }
 
 /// 后台装载索引：有就先用（哪怕旧），再从后台重建并替换。
@@ -36128,7 +36380,11 @@ unsafe fn sr_rows_fill(st: &mut State) {
         }
     }
     for h in hits {
-        let dir = h.path.rsplit_once('\\').map(|(d, _)| d.to_string()).unwrap_or_default();
+        // 兼容 / 和 \ 两种分隔符：索引里是反斜杠，但外部注入/异常路径可能用正斜杠
+        let dir = match h.path.rfind(|c| c == '\\' || c == '/') {
+            Some(p) => h.path[..p].to_string(),
+            None => String::new(),
+        };
         st.sr_rows.push(SrRow {
             kind: if h.is_dir { 3 } else { 0 },
             snippet: h.snippet.clone(),
@@ -36155,9 +36411,17 @@ unsafe fn sr_apply(st: &mut State) {
     if !keep {
         st.sr_sel = 0;
         st.sr_scroll = 0;
+        // 查询真变了 → 旧行号失效，气泡/计时一起清
+        st.sr_tip_hover = None;
+        st.sr_tip_since = 0.0;
+        let h = SEARCH_HWND.load(Ordering::SeqCst);
+        if h != 0 {
+            let _ = KillTimer(HWND(h as *mut c_void), TIMER_SR_TIP);
+        }
     }
     if q.is_empty() {
         st.sr_note.clear();
+        st.sr_total = 0;
         return;
     }
     let t0 = std::time::Instant::now();
@@ -36197,6 +36461,8 @@ unsafe fn sr_apply(st: &mut State) {
     if sr_filter_n(st) > 0 {
         hits.retain(|h| sr_filter_ok(st, h));
     }
+    // 真实命中总数（截断前）——状态栏显示「N 项」，像 Everything 那样让人一眼看到全量。
+    st.sr_total = hits.len();
     hits.truncate(SR_LIMIT);
     st.sr_hits = hits;
     st.sr_note = format!("{:.0}ms", t0.elapsed().as_secs_f32() * 1000.0);
@@ -36293,14 +36559,15 @@ unsafe fn search_draw(st: &mut State, dc: HDC) {
     } else {
         g_fill(
             dc,
-            RECT { left: -S_M, top: -S_M, right: CL_W + S_M, bottom: CL_H + S_M },
+            RECT { left: -S_M, top: -S_M, right: SR_CARD_W + S_M, bottom: SR_CARD_H + S_M },
             pal.wall,
         );
         g_shadow(dc, s, CL_RAD, &pal);
         g_rrect(dc, s, CL_RAD, pal.paper, Some(mixc(pal.edge, pal.ink, 0.18)), 1);
     }
-    // 右上角只留索引规模；输入框与它同一行
-    // 用户 2026-11-27：文件总数没意义 → 显示索引用的是什么时候的数据
+    // 右上角只在**有事发生**时才显示文字（准备/重建/正文索引进度）。
+    // 稳定态（watcher 活着 / 几天前建的）一个字都不给——用户 2026-12-06：
+    // 「索引：实时」这还有啥用？常态不是信息，纯占地方。
     let info = if !SR_READY.load(Ordering::Relaxed) {
         String::from("准备索引…")
     } else if SR_BUILDING.load(Ordering::Relaxed) {
@@ -36311,26 +36578,15 @@ unsafe fn search_draw(st: &mut State, dc: HDC) {
             BODY_PROGRESS.load(Ordering::Relaxed) / 1000,
             BODY_TOTAL.load(Ordering::Relaxed) / 1000
         )
-    } else if IDX_WATCHERS.load(Ordering::Relaxed) > 0 {
-        // 不再显示笼统的「同步中…」：脏目录补补丁是后台几秒的事，
-        // 用户看不出「在同步什么」只会焦虑。watcher 活着 = 实时，这才是稳定信息。
-        String::from("索引：实时")
     } else {
-        let b = idx_built_at();
-        let days = if b == 0 {
-            -1
-        } else {
-            ((unix_now() as u64).saturating_sub(b) / 86400) as i32
-        };
-        match days {
-            -1 => String::from("索引：未知"),
-            0 => String::from("索引：今天更新"),
-            d => format!("索引：{d} 天前"),
-        }
+        String::new()
     };
     let ir = sr_input_rect();
     {
-        let info_r = RECT { left: ir.right + 6, top: ir.top, right: sr_sheet().right - 6, bottom: ir.bottom };
+        // 索引状态贴着「常用类型」胶囊的左边（右缘是芯片区，以前贴 sheet 右缘
+        // 会从筛选胶囊旁边露出半截字——用户 2026-12-05 截图报）
+        let info_right = sr_type_chip_rect(st.c_lo_dc, st).left - 10;
+        let info_r = RECT { left: ir.right + 6, top: ir.top, right: info_right, bottom: ir.bottom };
         c_text(dc, &info, info_r, mixc(pal.edge, pal.ink, 0.30), st.cf_small, 2);
     }
 
@@ -36367,19 +36623,6 @@ unsafe fn search_draw(st: &mut State, dc: HDC) {
         c_line(dc, caret_x, ir.top + 10, caret_x, ir.bottom - 10, 1 + SS, pal.ink);
     }
 
-    // 排序胶囊
-    for (r, idx) in sr_chip_rects(st.c_lo_dc, st) {
-        let on = st.sr_sort == idx;
-        let bg = if on { pal.ink } else { mixc(pal.paper, pal.ink, 0.10) };
-        let fg = if on { pal.paper } else { mixc(pal.edge, pal.ink, 0.45) };
-        g_rrect_alpha(dc, r, (r.bottom - r.top) / 2, bg, 255);
-        let label = if on {
-            format!("{} {}", SR_SORT_NAMES[idx as usize], if st.sr_sort_dir { "↓" } else { "↑" })
-        } else {
-            SR_SORT_NAMES[idx as usize].to_string()
-        };
-        c_text(dc, &label, r, fg, st.cf_small, 1);
-    }
     // 「常用类型」：多选类型（空 = 全部）；「筛选」：时间/大小/范围
     {
         let tr = sr_type_chip_rect(st.c_lo_dc, st);
@@ -36398,16 +36641,7 @@ unsafe fn search_draw(st: &mut State, dc: HDC) {
         let label = if n == 0 { "筛选".to_string() } else { format!("筛选 {n}") };
         c_text(dc, &label, fr, fg, st.cf_small, 1);
     }
-    // 行号计数放胶囊行右侧（省掉一整条底栏）
-    if !st.sr_rows.is_empty() {
-        let cr = sr_chips_rect();
-        let cnt = if st.sr_multi.is_empty() {
-            format!("{} / {}", st.sr_sel.min(st.sr_rows.len() - 1) + 1, st.sr_rows.len())
-        } else {
-            format!("已选 {}", st.sr_multi.len())
-        };
-        c_text(dc, &cnt, cr, mixc(pal.edge, pal.ink, 0.30), st.cf_small, 2);
-    }
+    // 行号计数改到底部状态栏右侧（搜索框那行留给类型/筛选胶囊）
 
     // 结果列表
     let lr = sr_list_rect();
@@ -36428,91 +36662,132 @@ unsafe fn search_draw(st: &mut State, dc: HDC) {
         }
     } else {
         let sel = st.sr_sel.min(n.saturating_sub(1));
-        // 选中行必须可见（行高不一致，向上/向下各扫一遍）
-        let mut acc = 0i32;
-        for i in st.sr_scroll..n {
-            if i == sel {
-                break;
-            }
-            acc += sr_row_h(&st.sr_rows[i]);
-        }
+        // 选中行必须可见：行高统一 22，直接按可视行数算，不用逐行累加
+        let vis = (((lr.bottom - sr_rows_top()) / SR_ROW_H).max(1)) as usize;
         if sel < st.sr_scroll {
             st.sr_scroll = sel;
-        } else if acc >= lr.bottom - lr.top {
-            // 从选中行往下数，倒推起始行
-            let mut need = sr_row_h(&st.sr_rows[sel]);
-            let mut sc = sel;
-            while sc > 0 {
-                let h = sr_row_h(&st.sr_rows[sc - 1]);
-                if need + h > lr.bottom - lr.top {
-                    break;
-                }
-                need += h;
-                sc -= 1;
-            }
-            st.sr_scroll = sc;
+        } else if sel >= st.sr_scroll + vis {
+            st.sr_scroll = sel + 1 - vis;
         }
-        let mut y = lr.top;
+        // 行数变少（重搜/筛选）后 scroll 可能越界，夹回可视范围，滑块算式才成立
+        st.sr_scroll = st.sr_scroll.min(n.saturating_sub(vis));
+        // 列头（名称 / 路径 / 大小 / 修改时间）：不随滚动移动，像 Everything 的表头。
+        // 点表头 = 排序（同一列再点 = 反转）。可点性要看得出来（用户 2026-12-05）：
+        // 非当前列常驻一对淡墨 ↑↓，hover 变深；当前排序列 ink + ↑/↓。
+        {
+            let hr = RECT { left: lr.left, top: lr.top, right: lr.right, bottom: lr.top + SR_COLHEAD_H };
+            for (r, id) in sr_header_rects() {
+                let on = st.sr_sort == id;
+                let hovered = st.sr_hcol_hover == Some(id);
+                let hc = if on {
+                    pal.ink
+                } else if hovered {
+                    mixc(pal.edge, pal.ink, 0.58)
+                } else {
+                    mixc(pal.edge, pal.ink, 0.36)
+                };
+                // 大小 / 修改时间右对齐，名称 / 路径左对齐
+                let align = if id == 3 || id == 1 { 2 } else { 0 };
+                if on {
+                    let label = format!(
+                        "{} {}",
+                        SR_HEADER_NAMES[id as usize],
+                        if st.sr_sort_dir { "↓" } else { "↑" }
+                    );
+                    c_text(dc, &label, r, hc, st.cf_small, align);
+                } else {
+                    let name = SR_HEADER_NAMES[id as usize];
+                    let gcol = mixc(pal.edge, pal.ink, if hovered { 0.55 } else { 0.20 });
+                    let gw = s_text_w(dc, "↑↓", st.cf_small);
+                    let (label_r, glyph_r) = if align == 2 {
+                        // 右对齐列：文字往回收，箭头贴列右缘
+                        let lr2 = RECT { left: r.left, top: r.top, right: r.right - gw - 4, bottom: r.bottom };
+                        let gr = RECT { left: r.right - gw, top: r.top, right: r.right, bottom: r.bottom };
+                        (lr2, gr)
+                    } else {
+                        let lw = s_text_w(dc, name, st.cf_small);
+                        let lr2 = RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+                        let gr = RECT { left: r.left + lw + 4, top: r.top, right: r.left + lw + 4 + gw, bottom: r.bottom };
+                        (lr2, gr)
+                    };
+                    c_text(dc, name, label_r, hc, st.cf_small, align);
+                    c_text(dc, "↑↓", glyph_r, gcol, st.cf_small, 0);
+                }
+            }
+            c_line(dc, lr.left, hr.bottom, lr.right, hr.bottom, 1, mixc(pal.edge, pal.ink, 0.10));
+        }
+        let mut y = sr_rows_top();
         for i in st.sr_scroll..n {
             let row = &st.sr_rows[i];
             let rh = sr_row_h(row);
             if y + rh > lr.bottom + 2 {
                 break;
             }
-            let r = RECT { left: lr.left, top: y, right: lr.right, bottom: y + rh - 4 };
-            if i == sel {
-                g_rrect_alpha(dc, r, 8, pal.ink, 14);
-                g_rrect_stroke(dc, r, 8, mixc(pal.edge, pal.ink, 0.20), 1);
+            // 行矩形右缘收进 10px（= 列 pad）：斑马/选中描边不铺到卡片边缘，
+            // 给右侧滚动条让位，两者不叠（用户 2026-12-06 加滚动条时顺手修）
+            let r = RECT { left: lr.left, top: y, right: lr.right - 10, bottom: y + rh };
+            // 斑马纹 / hover / 多选 / 选中：极浅墨色叠加，保持黑白灰扁平
+            if i % 2 == 1 {
+                g_rrect_alpha(dc, r, 3, pal.ink, 5);
+            }
+            if st.sr_row_hover == Some(i) && i != sel {
+                g_rrect_alpha(dc, r, 3, pal.ink, 10);
             }
             if st.sr_multi.contains(&i) {
-                g_rrect_alpha(dc, r, 8, pal.ink, 26);
-                g_rrect_stroke(dc, r, 8, mixc(pal.ink, pal.paper, 0.30), 1);
+                g_rrect_alpha(dc, r, 3, pal.ink, 22);
             }
+            if i == sel {
+                g_rrect_alpha(dc, r, 3, pal.ink, 16);
+                g_rrect_stroke(dc, r, 3, mixc(pal.edge, pal.ink, 0.18), 1);
+            }
+            let (nr, pr, szr, dr, actr) = sr_cols(r);
+            let cy = (r.top + r.bottom) / 2;
+            // 单行文字盒：以行中心为基准，高 16 足够容纳 12px 字且垂直居中
+            let tv = |c: RECT| RECT { left: c.left, top: cy - 8, right: c.right, bottom: cy + 8 };
+            // 目录头缩进放展开箭头，展开文件缩进半格；普通文件不缩进
+            let indent = if row.kind == 1 { 16 } else if row.kind == 2 { 16 } else { 0 };
             if row.kind == 1 {
-                // 目录头：▸/▾ + 名字 + N 项，下面是完整路径
-                let cy = (r.top + r.bottom) / 2;
-                let cx = r.left + 16;
-                if st.sr_dir_open.as_deref() == Some(row.path.as_str()) {
-                    c_line(dc, cx, cy - 2, cx + 4, cy + 3, 1 + SS, pal.ink);
-                    c_line(dc, cx + 4, cy + 3, cx + 8, cy - 2, 1 + SS, pal.ink);
+                let open = st.sr_dir_open.as_deref() == Some(row.path.as_str());
+                let ax = nr.left + 1;
+                if open {
+                    c_line(dc, ax, cy - 2, ax + 4, cy + 3, 1 + SS, pal.ink);
+                    c_line(dc, ax + 4, cy + 3, ax + 8, cy - 2, 1 + SS, pal.ink);
                 } else {
-                    c_line(dc, cx, cy - 3, cx + 5, cy, 1 + SS, pal.ink);
-                    c_line(dc, cx + 5, cy, cx, cy + 3, 1 + SS, pal.ink);
-                }
-                let name_r = RECT { left: r.left + 30, top: r.top + 1, right: r.right - 90, bottom: r.top + 19 };
-                c_text(dc, &row.name, name_r, pal.ink, st.cf_note, 0);
-                let cnt_r = RECT { left: r.right - 86, top: r.top + 2, right: r.right - 12, bottom: r.top + 20 };
-                c_text(dc, &format!("{} 项", row.count), cnt_r, mixc(pal.edge, pal.ink, 0.35), st.cf_small, 2);
-                let sub_r = RECT { left: r.left + 30, top: r.top + 18, right: r.right - 12, bottom: r.top + 35 };
-                c_text(dc, &row.sub, sub_r, mixc(pal.edge, pal.ink, 0.30), st.cf_small, 0);
-            } else if row.kind == 2 {
-                // 展开目录里的文件：缩进 + 左侧细导引线
-                c_line(dc, r.left + 22, r.top, r.left + 22, r.bottom, 1, mixc(pal.paper, pal.ink, 0.16));
-                let name_r = RECT { left: r.left + 30, top: r.top + 1, right: r.right - 90, bottom: r.top + 21 };
-                c_text(dc, &row.name, name_r, pal.ink, st.cf_note, 0);
-                if st.sr_row_hover != Some(i) {
-                    let meta = format!("{} · {}", sr_fmt_date(row.mtime), sr_fmt_size(row.size_kb));
-                    let meta_r = RECT { left: r.right - 118, top: r.top + 6, right: r.right - 12, bottom: r.top + 24 };
-                    c_text(dc, &meta, meta_r, mixc(pal.edge, pal.ink, 0.30), st.cf_small, 2);
-                }
-            } else {
-                let name_r = RECT { left: r.left + 12, top: r.top + 3, right: r.right - 90, bottom: r.top + 23 };
-                c_text_hl(dc, st, &pal, &row.name, name_r, pal.ink, st.cf_note, &hl_toks);
-                let sub_r = RECT { left: r.left + 12, top: r.top + 22, right: r.right - 78, bottom: r.top + 40 };
-                let sub_txt = row.snippet.as_deref().unwrap_or(row.sub.as_str());
-                let sub_col = if row.snippet.is_some() { mixc(pal.edge, pal.ink, 0.46) } else { mixc(pal.edge, pal.ink, 0.34) };
-                c_text_hl(dc, st, &pal, sub_txt, sub_r, sub_col, st.cf_small, &hl_toks);
-                if st.sr_row_hover != Some(i) {
-                    let date_r = RECT { left: r.right - 86, top: r.top + 5, right: r.right - 12, bottom: r.top + 22 };
-                    c_text(dc, &sr_fmt_date(row.mtime), date_r, mixc(pal.edge, pal.ink, 0.30), st.cf_small, 2);
-                    let size_r = RECT { left: r.right - 70, top: r.top + 22, right: r.right - 12, bottom: r.top + 40 };
-                    let size_txt = if row.kind == 3 { "文件夹".to_string() } else { sr_fmt_size(row.size_kb) };
-                    c_text(dc, &size_txt, size_r, mixc(pal.edge, pal.ink, 0.30), st.cf_small, 2);
+                    c_line(dc, ax, cy - 3, ax + 5, cy, 1 + SS, pal.ink);
+                    c_line(dc, ax + 5, cy, ax, cy + 3, 1 + SS, pal.ink);
                 }
             }
-            // hover 行右侧浮出「打开目录」小按钮（不悬浮完全看不见，不干扰列表）
+            if row.kind == 2 {
+                // 展开目录里的文件：左侧细导引线
+                c_line(dc, nr.left + 4, r.top, nr.left + 4, r.bottom, 1, mixc(pal.paper, pal.ink, 0.14));
+            }
+            // 名称（定宽 + 中间省略保扩展名 + 命中高亮）
+            let nm_r = RECT { left: nr.left + indent, top: nr.top, right: nr.right, bottom: nr.bottom };
+            let nm_w = nm_r.right - nm_r.left;
+            let nm = sr_mid_ellipsis(st.c_lo_dc, &row.name, nm_w, st.cf_tile);
+            c_text_hl(dc, st, &pal, &nm, tv(nm_r), pal.ink, st.cf_tile, &hl_toks);
+            // 路径列：正文命中时用片段顶替（片段更有价值），否则显示所在目录。
+            // ⚠️ 先截到列宽再高亮，否则长路径画出列外压到大小/时间（用户 2026-12-05 截图报）。
+            let sub_raw = row.snippet.as_deref().unwrap_or(row.sub.as_str());
+            let sub_txt = sr_fit_tail(st.c_lo_dc, sub_raw, pr.right - pr.left, st.cf_small);
+            let sub_col = if row.snippet.is_some() { mixc(pal.edge, pal.ink, 0.46) } else { mixc(pal.edge, pal.ink, 0.32) };
+            c_text_hl(dc, st, &pal, &sub_txt, tv(pr), sub_col, st.cf_small, &hl_toks);
+            // 大小 / 修改时间：**永远画**（用户 2026-12-05：hover 出「打开目录」时不许把它们藏起来），
+            // 按钮有自己的常驻「操作」列，不再压字
+            {
+                let size_txt = if row.kind == 1 {
+                    format!("{} 项", row.count)
+                } else if row.kind == 3 {
+                    String::from("文件夹")
+                } else {
+                    sr_fmt_size(row.size_kb)
+                };
+                c_text(dc, &size_txt, tv(szr), mixc(pal.edge, pal.ink, 0.30), st.cf_small, 2);
+                c_text(dc, &sr_fmt_date(row.mtime), tv(dr), mixc(pal.edge, pal.ink, 0.30), st.cf_small, 2);
+            }
+            // 「操作」列：hover 那行浮出「打开目录」小按钮（平时留白，不干扰列表）
             if st.sr_row_hover == Some(i) && row.kind != 1 {
-                let br = sr_folder_btn_rect(r);
+                let br = RECT { left: actr.left, top: cy - 9, right: actr.right, bottom: cy + 9 };
                 if st.sr_btn_hover {
                     g_rrect_alpha(dc, br, 6, pal.ink, 255);
                     c_text(dc, "打开目录", br, pal.paper, st.cf_small, 1);
@@ -36523,6 +36798,14 @@ unsafe fn search_draw(st: &mut State, dc: HDC) {
                 }
             }
             y += rh;
+        }
+        // 右侧滚动条：结果可滚就常驻（不画用户不知道下面还有东西）。
+        // 轨道极淡、滑块 hover/拖动变深，黑白灰扁平。
+        if let Some((tt, th_h)) = sr_sb_thumb(n, sr_vis_rows(), st.sr_scroll) {
+            let tr = sr_sb_track();
+            g_rrect_alpha(dc, tr, 2, pal.ink, 10);
+            let thr = RECT { left: tr.left, top: tt, right: tr.right, bottom: tt + th_h };
+            g_rrect_alpha(dc, thr, 2, pal.ink, if st.sr_sb_drag || st.sr_sb_hover { 130 } else { 70 });
         }
     }
     // 类型下拉最后画（盖在列表上面）；「全部」= 没有选中任何类型
@@ -36587,15 +36870,148 @@ unsafe fn search_draw(st: &mut State, dc: HDC) {
             c_text(dc, name, r, fg, st.cf_small, 1);
         }
     }
+    // hover 结果行：只弹「鼠标所在那一列」的完整内容 —— 名称列弹名称、路径列弹路径，
+    // 不再把名字和路径一块塞进一个气泡；且只有该列真的显示不开才弹（能显示就绝不弹）。
+    if let Some(i) = st.sr_tip_hover {
+        if st.sr_tip_col != 2 && sr_col_truncated(st, i, st.sr_tip_col) {
+            if let Some(rr) = sr_row_rect_at(st, i) {
+                let sheet = sr_sheet();
+                // ⚠️ 折行宽度必须 ≤ 气泡最终内宽，否则 c_text 的 DT_END_ELLIPSIS 会把末行截成「…」。
+                let max_w = sheet.right - sheet.left - 40;
+                let text = sr_col_text(st, i, st.sr_tip_col);
+                let font = if st.sr_tip_col == 0 { st.cf_note } else { st.cf_small };
+                let lines = sr_wrap(st.c_lo_dc, &text, max_w, font);
+                if !lines.is_empty() {
+                    let tw = lines.iter()
+                        .map(|l| s_text_w(st.c_lo_dc, l, font))
+                        .fold(0, i32::max);
+                    let w = (tw + 24).clamp(120, sheet.right - sheet.left - 16);
+                    let lh = 18i32;
+                    let h = 14 + lines.len() as i32 * lh;
+                    // 横向贴住当前列的左边缘（不跑到卡片外），纵向优先放在行下方
+                    let (nr, pr, _, _, _) = sr_cols(rr);
+                    let anchor = if st.sr_tip_col == 0 { nr.left } else { pr.left };
+                    let bx = anchor.min(sheet.right - 8 - w).max(sheet.left + 8);
+                    let mut by = rr.bottom + 3;
+                    if by + h > sheet.bottom - 4 {
+                        by = rr.top - h - 3; // 下面放不下就翻到上面
+                    }
+                    let by = by.max(sheet.top + 4);
+                    let br = RECT { left: bx, top: by, right: bx + w, bottom: by + h };
+                    g_shadow(dc, br, 8, &pal);
+                    g_rrect(dc, br, 8, mixc(pal.block, pal.paper, 0.04), Some(mixc(pal.edge, pal.ink, 0.16)), 1);
+                    for (k, l) in lines.iter().enumerate() {
+                        let t = by + 7 + k as i32 * lh;
+                        c_text(dc, l, RECT { left: bx + 12, top: t, right: bx + w - 12, bottom: t + lh - 1 },
+                            pal.paper, font, 0);
+                    }
+                }
+            }
+        }
+    }
+    // 底部状态栏：结果总数 + 当前排序 + 「恢复相关度」+ 行号/耗时。
+    // 像 Everything 那样一眼看到「全量有多少」，而不是只看到当前装载的十几行。
+    {
+        let bar = sr_status_bar_rect();
+        c_line(dc, bar.left, bar.top, bar.right, bar.top, 1, mixc(pal.edge, pal.ink, 0.12));
+        let segs = sr_status_segs(st.c_lo_dc, st);
+        let col = mixc(pal.edge, pal.ink, 0.32);
+        c_text(dc, &segs.0, segs.1, col, st.cf_small, 0);
+        if let Some((txt, r)) = &segs.2 {
+            c_text(dc, txt, *r, mixc(pal.edge, pal.ink, 0.48), st.cf_small, 0);
+        }
+        if let Some(r) = segs.3 {
+            // 「恢复相关度」：小胶囊，点一下回到默认的相关度排序
+            let bg = if st.sr_reset_hover { mixc(pal.paper, pal.ink, 0.16) } else { mixc(pal.paper, pal.ink, 0.07) };
+            g_rrect_alpha(dc, r, (r.bottom - r.top) / 2, bg, 255);
+            c_text(dc, "恢复相关度", r, mixc(pal.edge, pal.ink, 0.62), st.cf_small, 1);
+        }
+        // 右侧：行号 / 已选 + 耗时
+        let mut right_txt = String::new();
+        if !st.sr_rows.is_empty() {
+            right_txt = if st.sr_multi.is_empty() {
+                format!("{} / {}", st.sr_sel.min(st.sr_rows.len() - 1) + 1, st.sr_rows.len())
+            } else {
+                format!("已选 {}", st.sr_multi.len())
+            };
+        }
+        if !st.sr_note.is_empty() {
+            if !right_txt.is_empty() {
+                right_txt.push_str(" · ");
+            }
+            right_txt.push_str(&st.sr_note);
+        }
+        if !right_txt.is_empty() {
+            c_text(dc, &right_txt, RECT { left: bar.right - 160, top: bar.top + 2, right: bar.right, bottom: bar.bottom },
+                mixc(pal.edge, pal.ink, 0.26), st.cf_small, 2);
+        }
+    }
+}
+
+/// 底部状态栏的矩形（绘制与命中共用）
+fn sr_status_bar_rect() -> RECT {
+    let s = sr_sheet();
+    RECT { left: s.left + 8, top: s.bottom - 6 - SR_STATUS_H, right: s.right - 8, bottom: s.bottom - 6 }
+}
+
+/// 状态栏左侧三段：总数 / 当前排序标签 / 「恢复相关度」按钮（排序=相关度时后两段不存在）。
+/// 绘制和命中都走这里，保证点到的就是看到的。
+unsafe fn sr_status_segs(dc: HDC, st: &State) -> (String, RECT, Option<(String, RECT)>, Option<RECT>) {
+    let bar = sr_status_bar_rect();
+    let total = if st.sr_total == 0 { String::new() } else { format!("{} 项", st.sr_total) };
+    let tw = s_text_w(dc, &total, st.cf_small);
+    let total_r = RECT { left: bar.left, top: bar.top + 2, right: bar.left + tw, bottom: bar.bottom };
+    let mut x = bar.left + tw + 12;
+    let mut sort_seg = None;
+    let mut reset_r = None;
+    if st.sr_sort != 0 {
+        let label = format!(
+            "{} {}",
+            SR_SORT_NAMES[(st.sr_sort as usize).min(SR_SORT_NAMES.len() - 1)],
+            if st.sr_sort_dir { "↓" } else { "↑" }
+        );
+        let w = s_text_w(dc, &label, st.cf_small);
+        sort_seg = Some((label, RECT { left: x, top: bar.top + 2, right: x + w, bottom: bar.bottom }));
+        x += w + 10;
+        let rw = s_text_w(dc, "恢复相关度", st.cf_small) + 16;
+        reset_r = Some(RECT { left: x, top: bar.top + 3, right: x + rw, bottom: bar.bottom - 1 });
+    }
+    (total, total_r, sort_seg, reset_r)
+}
+
+/// 一屏能完整放下的结果行数（滚动条/翻页共用同一口径）
+fn sr_vis_rows() -> usize {
+    let lr = sr_list_rect();
+    (((lr.bottom - sr_rows_top()) / SR_ROW_H).max(1)) as usize
+}
+
+/// 右侧滚动条几何：轨道从表头下沿到列表底，宽 4px，贴列表右缘。
+/// 行/列内容的右 pad 是 10，滑块占 [right-7, right-3]，不压任何字。
+fn sr_sb_track() -> RECT {
+    let lr = sr_list_rect();
+    RECT { left: lr.right - 7, top: sr_rows_top() + 2, right: lr.right - 3, bottom: lr.bottom - 2 }
+}
+
+/// 滑块的 (top, 高)。n ≤ vis（没得滚）→ None。
+fn sr_sb_thumb(n: usize, vis: usize, scroll: usize) -> Option<(i32, i32)> {
+    if vis == 0 || n <= vis {
+        return None;
+    }
+    let tr = sr_sb_track();
+    let th = tr.bottom - tr.top;
+    let h = (((vis as f32 / n as f32) * th as f32).round() as i32).max(28);
+    let max_off = (n - vis) as f32;
+    let top = tr.top + ((scroll as f32 / max_off) * ((th - h) as f32)).round() as i32;
+    Some((top.clamp(tr.top, tr.bottom - h), h))
 }
 
 /// 光标在列表的哪一行（行高不一致，逐行累加）
 fn sr_row_at(st: &State, x: i32, y: i32) -> Option<usize> {
     let lr = sr_list_rect();
-    if x < lr.left || x > lr.right || y < lr.top || y > lr.bottom {
+    if x < lr.left || x > lr.right || y < sr_rows_top() || y > lr.bottom {
         return None;
     }
-    let mut yy = lr.top;
+    let mut yy = sr_rows_top();
     for i in st.sr_scroll..st.sr_rows.len() {
         let h = sr_row_h(&st.sr_rows[i]);
         if y >= yy && y < yy + h {
@@ -36612,11 +37028,11 @@ fn sr_row_at(st: &State, x: i32, y: i32) -> Option<usize> {
 /// 第 i 行的矩形（绘制/命中共用；行高不一致，逐行累加）
 fn sr_row_rect_at(st: &State, i: usize) -> Option<RECT> {
     let lr = sr_list_rect();
-    let mut yy = lr.top;
+    let mut yy = sr_rows_top();
     for j in st.sr_scroll..st.sr_rows.len() {
         let h = sr_row_h(&st.sr_rows[j]);
         if j == i {
-            return Some(RECT { left: lr.left, top: yy, right: lr.right, bottom: yy + h - 4 });
+            return Some(RECT { left: lr.left, top: yy, right: lr.right - 10, bottom: yy + h });
         }
         yy += h;
         if yy > lr.bottom + 40 {
@@ -36647,13 +37063,11 @@ unsafe fn sr_dir_toggle(st: &mut State, i: usize) {
     }
 }
 
-/// 行高：目录头 40、展开后的文件 34、普通文件 44
-fn sr_row_h(row: &SrRow) -> i32 {
-    match row.kind {
-        1 => 40,
-        2 => 34,
-        _ => 44,
-    }
+/// 行高：B 方案四列紧凑表格，目录头 / 展开文件 / 普通文件统一 22px。
+/// ⚠️ 行高必须一致，`sr_row_at` / `sr_row_rect_at` / 滚动可见性都靠累加，
+///    一旦不一致，命中矩形和绘制就会错位。
+fn sr_row_h(_row: &SrRow) -> i32 {
+    SR_ROW_H
 }
 
 /// 打字防抖：先记下待搜，55ms 后没有新输入再真正扫盘
@@ -36711,6 +37125,7 @@ unsafe fn open_search(st: &mut State) {
     SR_CLOSED_AT.store(0, Ordering::SeqCst);
     search_index_boot();
     let hwnd = HWND(h as *mut c_void);
+    CARD_KIND.store(1, Ordering::Relaxed); // 检索卡：720×520 画布/窗口
     st.sr_shown = true;
     st.sr_had_fg = false;
     st.sr_fg0 = now_s();
@@ -36723,6 +37138,8 @@ unsafe fn open_search(st: &mut State) {
     st.sr_search_pend = false;
     st.sr_press = None;
     st.sr_row_hover = None;
+    st.sr_tip_hover = None;
+    st.sr_tip_since = 0.0;
     st.sr_btn_hover = false;
     st.sr_types.clear();
     st.sr_type_open = false;
@@ -36739,6 +37156,7 @@ unsafe fn open_search(st: &mut State) {
     st.sr_scroll = 0;
     st.sr_blink = true;
     st.sr_note.clear();
+    st.sr_total = 0;
     let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
     st.sr_x = (sw - card_win_w()) / 2;
     st.sr_y = (sh - card_win_h()) / 2;
@@ -36773,6 +37191,7 @@ unsafe fn close_search(st: &mut State) {
         let _ = KillTimer(hwnd, TIMER_SR_BLINK);
         let _ = KillTimer(hwnd, TIMER_SR_FG);
         let _ = KillTimer(hwnd, TIMER_SR_SEARCH);
+        let _ = KillTimer(hwnd, TIMER_SR_TIP);
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
 }
@@ -36936,7 +37355,26 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_SETCURSOR => {
-            let _ = SetCursor(LoadCursorW(None, IDC_ARROW).unwrap_or(HCURSOR(ptr::null_mut())));
+            // 表头 / 状态栏「恢复相关度」上给手型（可点排序的可见提示）。
+            // ⚠️ WM_SETCURSOR 的 lParam 不是坐标（是命中码），用 GetMessagePos 取鼠标屏幕位。
+            let mut mp = POINT {
+                x: (GetMessagePos() & 0xFFFF) as u16 as i16 as i32,
+                y: ((GetMessagePos() >> 16) & 0xFFFF) as u16 as i16 as i32,
+            };
+            let _ = ScreenToClient(hwnd, &mut mp);
+            let (x, y) = (card_local(mp.x), card_local(mp.y));
+            let over_hdr = sr_header_rects()
+                .iter()
+                .any(|(r, _)| x >= r.left && x <= r.right && y >= r.top && y <= r.bottom);
+            let over_reset = {
+                let stc = state_of(hwnd);
+                unsafe { sr_status_segs(stc.c_lo_dc, stc) }
+                    .3
+                    .map(|r| x >= r.left && x <= r.right && y >= r.top && y <= r.bottom)
+                    .unwrap_or(false)
+            };
+            let cur = if over_hdr || over_reset { IDC_HAND } else { IDC_ARROW };
+            let _ = SetCursor(LoadCursorW(None, cur).unwrap_or(HCURSOR(ptr::null_mut())));
             LRESULT(1)
         }
         WM_NCHITTEST => {
@@ -37044,7 +37482,7 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 search_present(st);
                 return LRESULT(0);
             }
-            // 胶囊：排序 + 类型 + 筛选
+            // 胶囊：类型 + 筛选（排序改成点表头了）
             if y >= sr_chips_rect().top && y <= sr_chips_rect().bottom {
                 let dc = HDC(st.c_lo_dc.0);
                 let fr = sr_filter_chip_rect(dc, st);
@@ -37078,29 +37516,66 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     search_present(st);
                     return LRESULT(0);
                 }
-                let hit = sr_chip_rects(dc, st)
-                    .into_iter()
-                    .find(|(r, _)| x >= r.left && x <= r.right)
-                    .map(|(_, i)| i);
-                if let Some(i) = hit {
-                    if st.sr_sort == i {
-                        st.sr_sort_dir = !st.sr_sort_dir;
-                    } else {
-                        st.sr_sort = i;
-                        st.sr_sort_dir = i == 1; // 时间默认新→旧，其余默认升序
-                    }
-                    st.sr_fopen = false;
-                    st.sr_fpin = false;
-                    st.sr_fhover = None;
-                    st.sr_type_open = false;
-                    st.sr_tpin = false;
-                    st.sr_type_hover = None;
-                    st.sr_multi.clear();
-                    st.sr_ms_anchor = None;
+                return LRESULT(0);
+            }
+            // 状态栏「恢复相关度」：点一下回到默认的相关度排序
+            if let Some(rr) = sr_status_segs(st.c_lo_dc, st).3 {
+                if in_rect(rr, x, y) {
+                    st.sr_sort = 0;
+                    st.sr_sort_dir = false;
+                    st.sr_reset_hover = false;
                     sr_rows_fill(st);
                     search_present(st);
+                    return LRESULT(0);
                 }
-                return LRESULT(0);
+            }
+            // 表头：点列头排序（同列再点 = 反转方向，像 Everything）
+            {
+                let lr = sr_list_rect();
+                if y >= lr.top && y < sr_rows_top() {
+                    let hit = sr_header_rects()
+                        .into_iter()
+                        .find(|(r, _)| x >= r.left && x <= r.right)
+                        .map(|(_, id)| id);
+                    if let Some(id) = hit {
+                        if st.sr_sort == id {
+                            st.sr_sort_dir = !st.sr_sort_dir;
+                        } else {
+                            st.sr_sort = id;
+                            st.sr_sort_dir = id == 1; // 时间默认新→旧，其余默认升序
+                        }
+                        st.sr_fopen = false;
+                        st.sr_fpin = false;
+                        st.sr_fhover = None;
+                        st.sr_type_open = false;
+                        st.sr_tpin = false;
+                        st.sr_type_hover = None;
+                        st.sr_multi.clear();
+                        st.sr_ms_anchor = None;
+                        sr_rows_fill(st);
+                        search_present(st);
+                    }
+                    return LRESULT(0);
+                }
+            }
+            // 滚动条：点滑块 = 开始拖（按住哪算哪，不失真）；点轨道 = 翻一页（Windows 惯例）
+            if let Some((tt, th_h)) = sr_sb_thumb(st.sr_rows.len(), sr_vis_rows(), st.sr_scroll) {
+                let tr = sr_sb_track();
+                if x >= tr.left {
+                    let thr = RECT { left: tr.left, top: tt, right: tr.right, bottom: tt + th_h };
+                    if y >= thr.top && y <= thr.bottom {
+                        st.sr_sb_drag = true;
+                        st.sr_sb_grab = y - thr.top;
+                        use windows::Win32::UI::Input::KeyboardAndMouse::SetCapture;
+                        let _ = SetCapture(hwnd);
+                    } else if y < thr.top {
+                        st.sr_sel = st.sr_sel.saturating_sub(sr_vis_rows());
+                    } else if !st.sr_rows.is_empty() {
+                        st.sr_sel = (st.sr_sel + sr_vis_rows()).min(st.sr_rows.len() - 1);
+                    }
+                    search_present(st);
+                    return LRESULT(0);
+                }
             }
             if let Some(i) = sr_row_at(st, x, y) {
                 let kind = st.sr_rows[i].kind;
@@ -37188,16 +37663,85 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     return LRESULT(0);
                 }
             }
+            // 拖滚动条滑块：滑块跟手，scroll = 光标在轨道里的比例 × 最大偏移
+            if st.sr_sb_drag {
+                let tr = sr_sb_track();
+                let n = st.sr_rows.len();
+                let vis = sr_vis_rows();
+                if let Some((_, th_h)) = sr_sb_thumb(n, vis, st.sr_scroll) {
+                    let denom = ((tr.bottom - tr.top) - th_h).max(1) as f32;
+                    let max_off = n - vis;
+                    let v = ((y - tr.top - st.sr_sb_grab) as f32 / denom * max_off as f32).round() as i64;
+                    st.sr_scroll = v.clamp(0, max_off as i64) as usize;
+                    // 选中行夹回可视窗口，别出现「选中行看不见」
+                    if st.sr_sel < st.sr_scroll {
+                        st.sr_sel = st.sr_scroll;
+                    } else if st.sr_sel >= st.sr_scroll + vis {
+                        st.sr_sel = st.sr_scroll + vis - 1;
+                    }
+                    search_present(st);
+                }
+                return LRESULT(0);
+            }
+            // 表头 / 状态栏按钮的 hover（点表头排序的可点性提示）
+            let hov_hcol = {
+                let lr = sr_list_rect();
+                if y >= lr.top && y < sr_rows_top() && x >= lr.left && x <= lr.right {
+                    sr_header_rects()
+                        .into_iter()
+                        .find(|(r, _)| x >= r.left && x <= r.right)
+                        .map(|(_, id)| id)
+                } else {
+                    None
+                }
+            };
+            let hov_reset = sr_status_segs(st.c_lo_dc, st)
+                .3
+                .map(|r| in_rect(r, x, y))
+                .unwrap_or(false);
+            let hov_sb = sr_sb_thumb(st.sr_rows.len(), sr_vis_rows(), st.sr_scroll)
+                .map(|(tt, th_h)| {
+                    let tr = sr_sb_track();
+                    x >= tr.left && y >= tr.top && y <= tr.bottom && y >= tt && y <= tt + th_h
+                })
+                .unwrap_or(false);
+            if hov_hcol != st.sr_hcol_hover || hov_reset != st.sr_reset_hover || hov_sb != st.sr_sb_hover {
+                st.sr_hcol_hover = hov_hcol;
+                st.sr_reset_hover = hov_reset;
+                st.sr_sb_hover = hov_sb;
+                search_present(st);
+            }
             // 行悬浮（决定右侧「打开目录」按钮露不露）+ 按钮自身高亮
             let hov_row = sr_row_at(st, x, y);
+            // 气泡跟着列走：名称列只弹名称、路径列只弹路径（同一行内横向移动也算换目标）
+            let hov_col = match hov_row {
+                Some(i) => sr_hover_col(st, x, i),
+                None => 2,
+            };
             let hov_btn = hov_row
                 .and_then(|i| sr_row_rect_at(st, i).map(|r| (i, r)))
                 .map(|(i, r)| st.sr_rows.get(i).map(|x| x.kind != 1).unwrap_or(false) && in_rect(sr_folder_btn_rect(r), x, y))
                 .unwrap_or(false);
-            if hov_row != st.sr_row_hover || hov_btn != st.sr_btn_hover {
+            if hov_row != st.sr_row_hover || hov_btn != st.sr_btn_hover || hov_col != st.sr_tip_col {
+                // hover 行/列一变：按钮即时响应，气泡重新计时（满 1 秒才出）
+                if hov_row != st.sr_row_hover || hov_col != st.sr_tip_col {
+                    st.sr_tip_hover = None;
+                    st.sr_tip_col = hov_col;
+                    st.sr_tip_since = now_s();
+                    if hov_row.is_some() && hov_col != 2 {
+                        let _ = SetTimer(hwnd, TIMER_SR_TIP, 120, None);
+                    } else {
+                        let _ = KillTimer(hwnd, TIMER_SR_TIP);
+                    }
+                }
                 st.sr_row_hover = hov_row;
                 st.sr_btn_hover = hov_btn;
                 search_present(st);
+            }
+            // 气泡被别处清掉后（滚轮/重搜/离开），鼠标还在同一格也要能重新计时出气泡
+            if st.sr_tip_hover.is_none() && st.sr_tip_since == 0.0 && hov_row.is_some() && hov_col != 2 {
+                st.sr_tip_since = now_s();
+                let _ = SetTimer(hwnd, TIMER_SR_TIP, 120, None);
             }
             let dc = HDC(st.c_lo_dc.0);
             let tr = sr_type_chip_rect(dc, st);
@@ -37287,9 +37831,18 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 st.sr_fhover = None;
                 rep = true;
             }
-            if st.sr_row_hover.is_some() || st.sr_btn_hover {
+            if st.sr_row_hover.is_some() || st.sr_btn_hover || st.sr_tip_hover.is_some() || st.sr_sb_hover {
                 st.sr_row_hover = None;
                 st.sr_btn_hover = false;
+                st.sr_tip_hover = None;
+                st.sr_tip_since = 0.0;
+                st.sr_sb_hover = false;
+                let _ = KillTimer(hwnd, TIMER_SR_TIP);
+                rep = true;
+            }
+            if st.sr_hcol_hover.is_some() || st.sr_reset_hover {
+                st.sr_hcol_hover = None;
+                st.sr_reset_hover = false;
                 rep = true;
             }
             if rep {
@@ -37300,6 +37853,12 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         WM_LBUTTONUP => {
             let st = state_of(hwnd);
             sr_flush_search(st, hwnd);
+            if st.sr_sb_drag {
+                st.sr_sb_drag = false;
+                use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+                let _ = ReleaseCapture();
+                search_present(st);
+            }
             if st.sr_drag {
                 st.sr_drag = false;
                 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
@@ -37372,6 +37931,10 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 }
             }
             st.sr_press = None;
+            // 滚轮换内容：气泡指向的行变了，立即收掉重新计时
+            st.sr_tip_hover = None;
+            st.sr_tip_since = 0.0;
+            let _ = KillTimer(hwnd, TIMER_SR_TIP);
             if st.sr_rows.is_empty() {
                 return LRESULT(0);
             }
@@ -37644,6 +38207,23 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     st.sr_body_ok = true;
                     sr_apply(st);
                     search_present(st);
+                }
+                TIMER_SR_TIP => {
+                    // 只有「鼠标还停在同一行同一列」且满 1 秒才出气泡；中途离开由 MOUSEMOVE/LEAVE 清掉。
+                    // 且该列必须真的显示不开——能完整显示就绝不出气泡（用户 2026-12-05 要求）。
+                    if let Some(i) = st.sr_row_hover {
+                        if st.sr_tip_col == 2 {
+                            let _ = KillTimer(hwnd, TIMER_SR_TIP);
+                        } else if st.sr_tip_hover != Some(i) && now_s() - st.sr_tip_since >= SR_TIP_DELAY_S {
+                            if sr_col_truncated(st, i, st.sr_tip_col) {
+                                st.sr_tip_hover = Some(i);
+                                search_present(st);
+                            }
+                            let _ = KillTimer(hwnd, TIMER_SR_TIP);
+                        }
+                    } else {
+                        let _ = KillTimer(hwnd, TIMER_SR_TIP);
+                    }
                 }
                 TIMER_SR_FG => {
                     if std::env::var_os("PIPIE_KEEP_CARDS").is_some() {
@@ -39128,10 +39708,12 @@ unsafe fn preview_load(st: &mut State, path: &str) {
     }
 }
 
-/// 结果行右侧的「打开所在目录」小按钮（只在 hover 那行浮出）
+/// 结果行「操作」列里的「打开所在目录」小按钮（只在 hover 那行浮出）。
+/// ⚠️ 必须和绘制用同一口径：都取 sr_cols 的第 5 列（act_r），否则命中会错位。
 fn sr_folder_btn_rect(row_r: RECT) -> RECT {
     let cy = (row_r.top + row_r.bottom) / 2;
-    RECT { left: row_r.right - 76, top: cy - 10, right: row_r.right - 10, bottom: cy + 10 }
+    let (_, _, _, _, actr) = sr_cols(row_r);
+    RECT { left: actr.left, top: cy - 9, right: actr.right, bottom: cy + 9 }
 }
 
 
@@ -41004,6 +41586,7 @@ fn main() {
         return;
     }
     if args.len() >= 2 && args[1] == "--search-dump" {
+        CARD_KIND.store(1, Ordering::Relaxed); // 检索卡 dump：720×520
         let dir = args.get(2).cloned().unwrap_or_else(|| ".".into());
         if let Ok(v) = std::env::var("PIPIE_CARD_SCALE") {
             if let Ok(f) = v.trim().parse::<f32>() {
@@ -41059,6 +41642,19 @@ fn main() {
                     st.sr_sort_dir = parts.get(1).map(|x| x.trim() == "1").unwrap_or(k == 1);
                 }
             }
+            // 测试入口：注入首条的文件名/路径（验证「中间省略保扩展名 + hover 气泡显全文」），
+            // 不进正常检索。和 PIPIE_SR_HOVERROW 等同一批离屏验证钩子。
+            if let Ok(n) = std::env::var("PIPIE_SR_NAME") {
+                if let Some(h) = st.sr_hits.first_mut() {
+                    h.name = n;
+                    if let Ok(p) = std::env::var("PIPIE_SR_PATH") {
+                        h.path = p;
+                    }
+                    h.snippet = None;
+                    h.score = 999;
+                    h.size_kb = 12;
+                }
+            }
             if let Ok(v) = std::env::var("PIPIE_SR_HOVERROW") {
                 if let Ok(n) = v.trim().parse::<usize>() {
                     st.sr_row_hover = Some(n);
@@ -41078,6 +41674,16 @@ fn main() {
             sr_rows_fill(&mut st);
             if std::env::var_os("PIPIE_SR_MULTI").is_some() && st.sr_rows.len() > 2 {
                 st.sr_multi = vec![1, 2];
+            }
+            // 离屏验证：直接摆出 tooltip 状态（0 = 名称列 · 1 = 路径列）；能否真画出来由「是否截断」决定
+            if let Ok(v) = std::env::var("PIPIE_SR_TIPROW") {
+                if let Ok(n) = v.trim().parse::<usize>() {
+                    st.sr_tip_hover = Some(n);
+                    st.sr_tip_col = std::env::var("PIPIE_SR_TIPCOL")
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u8>().ok())
+                        .unwrap_or(0);
+                }
             }
             for (name, dark) in [("search_dark", true), ("search_light", false)] {
                 st.glass_liquid = dark;
@@ -41119,26 +41725,22 @@ fn main() {
                 st.sr_fscope = 0;
                 sr_rows_fill(&mut st);
             }
-            // 目录聚合：折叠态 + 展开第一个目录
-            st.sr_sort = 2;
-            st.sr_dir_open = None;
+            // 点表头排序（大小 ↓）+ 第 2 行 hover：验证「打开目录」按钮不再吃掉大小/时间
+            st.sr_sort = 3;
+            st.sr_sort_dir = true;
+            st.sr_row_hover = Some(1);
+            st.sr_btn_hover = true;
+            st.sr_hcol_hover = Some(3);
             sr_rows_fill(&mut st);
-            st.sr_sel = 0;
             st.glass_liquid = true;
             card_render(&mut st, Card::Search);
-            dump_card_bmp("search_dir_dark", &dir, &st);
-            let first_dir = st
-                .sr_rows
-                .iter()
-                .find(|r| r.kind == 1)
-                .map(|r| r.path.clone());
-            if let Some(d) = first_dir {
-                st.sr_dir_open = Some(d);
-                sr_rows_fill(&mut st);
-                st.sr_sel = 1;
-                card_render(&mut st, Card::Search);
-                dump_card_bmp("search_dir_open_dark", &dir, &st);
-            }
+            dump_card_bmp("search_sort_size_dark", &dir, &st);
+            st.sr_row_hover = None;
+            st.sr_btn_hover = false;
+            st.sr_hcol_hover = None;
+            st.sr_sort = 0;
+            st.sr_sort_dir = false;
+            sr_rows_fill(&mut st);
             // 空查询（只有输入框 + 空列表）
             st.sr_q.clear();
             st.sr_sort = 0;
