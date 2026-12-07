@@ -1166,6 +1166,11 @@ struct State {
     pv_sel_b: Option<(usize, usize)>,
     pv_drag_sel: bool,
     pv_press: Option<(i32, i32)>,
+    /// 预览正文里要高亮的检索词（已小写；空 = 不高亮）
+    pv_hl: Vec<String>,
+    /// 打开预览后自动滚到第一处命中：>0 = 还要滚（数字是可再试的次数），
+    /// 0 = 滚好了/不需要滚。命中行没画出来时按实测行距推算，画出来了再按像素精调。
+    pv_hl_pending: u8,
     /// 结果行按下：(x, y, 行号) —— 松开=单击动作，移动>6px=拖出文件
     sr_press: Option<(i32, i32, usize)>,
     /// 鼠标悬停的结果行（右侧浮出「打开目录」小按钮，即时响应）
@@ -1841,6 +1846,8 @@ impl State {
             pv_sel_b: None,
             pv_drag_sel: false,
             pv_press: None,
+            pv_hl: Vec::new(),
+            pv_hl_pending: 0,
             sr_press: None,
             sr_row_hover: None,
             sr_tip_hover: None,
@@ -35189,45 +35196,59 @@ fn body_patch(prefixes: &[String]) {
 
 fn body_search(tokens: &[String], exclude: &std::collections::HashSet<String>, limit: usize) -> Vec<FileHit> {
     let mut out = Vec::new();
-    let g = BODY_DOCS.lock().unwrap_or_else(|e| e.into_inner());
-    for d in g.iter() {
-        if exclude.contains(&d.path_lc) {
-            continue;
-        }
-        let mut hit = true;
-        let mut first_at = usize::MAX;
-        let mut cnt = 0;
-        for t in tokens {
-            match d.text.find(t.as_str()) {
-                Some(p) => {
-                    cnt += 1;
-                    if p < first_at {
-                        first_at = p;
+    {
+        let g = BODY_DOCS.lock().unwrap_or_else(|e| e.into_inner());
+        for d in g.iter() {
+            if exclude.contains(&d.path_lc) {
+                continue;
+            }
+            let mut hit = true;
+            let mut first_at = usize::MAX;
+            let mut cnt = 0;
+            for t in tokens {
+                match d.text.find(t.as_str()) {
+                    Some(p) => {
+                        cnt += 1;
+                        if p < first_at {
+                            first_at = p;
+                        }
+                    }
+                    None => {
+                        hit = false;
+                        break;
                     }
                 }
-                None => {
-                    hit = false;
-                    break;
-                }
+            }
+            if !hit {
+                continue;
+            }
+            let (a, b) = snippet_span(&d.text, first_at);
+            let mut path = d.path_lc.clone();
+            // 正文索引存的是小写全路径；盘符按习惯大写显示（"e:\…" → "E:\…"）
+            if path.len() > 1 && path.as_bytes()[1] == b':' {
+                path[..1].make_ascii_uppercase();
+            }
+            let name = path.rsplit('\\').next().unwrap_or(&path).to_string();
+            out.push(FileHit {
+                score: 12 + (cnt.min(5) as i32) * 2,
+                path,
+                name,
+                mtime: d.mtime,
+                size_kb: 0,
+                is_dir: false,
+                snippet: Some(format!("…{}…", &d.text[a..b])),
+            });
+            if out.len() >= limit {
+                break;
             }
         }
-        if !hit {
-            continue;
-        }
-        let (a, b) = snippet_span(&d.text, first_at);
-        let path = d.path_lc.clone();
-        let name = path.rsplit('\\').next().unwrap_or(&path).to_string();
-        out.push(FileHit {
-            score: 12 + (cnt.min(5) as i32) * 2,
-            path,
-            name,
-            mtime: d.mtime,
-            size_kb: 0,
-            is_dir: false,
-            snippet: Some(format!("…{}…", &d.text[a..b])),
-        });
-        if out.len() >= limit {
-            break;
+    }
+    // 正文索引（body.idx）只存 path/mtime/text，**没有大小**：这里对最终 ≤limit 条
+    // 补一次 metadata —— 命中数很少（≤60），代价可忽略；口径和名字索引一致（ceil 到 KB）。
+    // 不补的话：列表大小列永远 0KB，按大小排序/大小筛选也会跟着错。
+    for h in out.iter_mut() {
+        if let Ok(m) = std::fs::metadata(&h.path) {
+            h.size_kb = (((m.len() + 1023) / 1024) as u32).min(u32::MAX - 1);
         }
     }
     out
@@ -36014,10 +36035,8 @@ fn sr_col_text(st: &State, i: usize, col: u8) -> String {
     };
     match col {
         0 => row.name.clone(),
-        1 => row
-            .snippet
-            .clone()
-            .unwrap_or_else(|| row.sub.clone()),
+        // 路径列只显示目录（正文命中片段不再顶替，见绘制处的注释）
+        1 => row.sub.clone(),
         _ => String::new(),
     }
 }
@@ -36064,6 +36083,46 @@ fn hl_spans(text: &str, toks: &[String]) -> Vec<(usize, usize)> {
             i = a + t.len();
             if rs.len() > 64 {
                 break;
+            }
+        }
+    }
+    rs.sort();
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (a, b) in rs {
+        if let Some(last) = out.last_mut() {
+            if a <= last.1 {
+                last.1 = last.1.max(b);
+                continue;
+            }
+        }
+        out.push((a, b));
+    }
+    out
+}
+
+/// 预览高亮：和 `hl_spans` 同一套语义，但返回**字符下标**（预览按字符铺 x，
+/// 折行段 VisLine.xs 的步长是字不是字节）。ASCII 大小写不敏感。
+fn hl_spans_chars(chars: &[char], toks: &[String]) -> Vec<(usize, usize)> {
+    if toks.is_empty() || chars.is_empty() {
+        return Vec::new();
+    }
+    let low: Vec<char> = chars.iter().map(|c| c.to_ascii_lowercase()).collect();
+    let mut rs: Vec<(usize, usize)> = Vec::new();
+    for t in toks {
+        let tc: Vec<char> = t.chars().collect();
+        if tc.is_empty() || tc.len() > low.len() {
+            continue;
+        }
+        let mut i = 0usize;
+        while i + tc.len() <= low.len() {
+            if low[i..i + tc.len()] == tc[..] {
+                rs.push((i, i + tc.len()));
+                i += tc.len();
+                if rs.len() > 4000 {
+                    break;
+                }
+            } else {
+                i += 1;
             }
         }
     }
@@ -36378,6 +36437,9 @@ fn sr_index_count() -> usize {
 struct SrRow {
     kind: u8,
     /// 正文命中片段（有就顶替第二行的路径）
+    /* 正文命中片段：列表已经不再显示（用户 2026-12-07 改成预览里高亮），
+       留着是为了排障时能直接看「正文为什么命中」，也给后续做搜索摘要留口子 */
+    #[allow(dead_code)]
     snippet: Option<String>, // 0 = 文件, 1 = 目录头
     name: String,
     sub: String,
@@ -36823,11 +36885,12 @@ unsafe fn search_draw(st: &mut State, dc: HDC) {
             let nm_w = nm_r.right - nm_r.left;
             let nm = sr_mid_ellipsis(st.c_lo_dc, &row.name, nm_w, st.cf_tile);
             c_text_hl(dc, st, &pal, &nm, tv(nm_r), pal.ink, st.cf_tile, &hl_toks);
-            // 路径列：正文命中时用片段顶替（片段更有价值），否则显示所在目录。
+            // 路径列：**永远显示所在目录**。正文命中片段不再顶替这一列
+            //（用户 2026-12-07：「路径正常展示路径，命中内容应该是在点击后的预览里展示高亮」）。
             // ⚠️ 先截到列宽再高亮，否则长路径画出列外压到大小/时间（用户 2026-12-05 截图报）。
-            let sub_raw = row.snippet.as_deref().unwrap_or(row.sub.as_str());
+            let sub_raw = row.sub.as_str();
             let sub_txt = sr_fit_tail(st.c_lo_dc, sub_raw, pr.right - pr.left, st.cf_small);
-            let sub_col = if row.snippet.is_some() { mixc(pal.edge, pal.ink, 0.46) } else { mixc(pal.edge, pal.ink, 0.32) };
+            let sub_col = mixc(pal.edge, pal.ink, 0.32);
             c_text_hl(dc, st, &pal, &sub_txt, tv(pr), sub_col, st.cf_small, &hl_toks);
             // 大小 / 修改时间：**永远画**（用户 2026-12-05：hover 出「打开目录」时不许把它们藏起来），
             // 按钮有自己的常驻「操作」列，不再压字
@@ -40156,6 +40219,30 @@ unsafe fn preview_copy(st: &mut State) -> bool {
 }
 
 /// 画一张预览卡：圆角纸 + 文件名 + 正文（Markdown / 图片 / 一句提示）
+/// 预览里实测的行距（可视段首尾两点算，比估算总高可靠）：表格/代码块混排时取平均。
+fn pv_line_pitch(st: &State, cs: f32) -> f32 {
+    if let (Some(a), Some(b)) = (st.pv_vis.first(), st.pv_vis.last()) {
+        if b.li > a.li {
+            return ((b.top - a.top) as f32 / (b.li - a.li) as f32).max(10.0 * cs);
+        }
+    }
+    22.0 * cs
+}
+
+/// 预览里第一处命中所在的逻辑行（没命中 = None）：打开预览时把视口对过去用。
+fn pv_first_match_line(st: &State) -> Option<usize> {
+    if st.pv_hl.is_empty() {
+        return None;
+    }
+    for (i, l) in st.pv_lines.iter().enumerate() {
+        let chars: Vec<char> = l.text.chars().collect();
+        if !hl_spans_chars(&chars, &st.pv_hl).is_empty() {
+            return Some(i);
+        }
+    }
+    None
+}
+
 unsafe fn pv_render(st: &mut State) {
     let cs = card_scale();
     let sm = (PV_SM as f32 * cs).round() as i32;
@@ -40302,6 +40389,8 @@ unsafe fn pv_render(st: &mut State) {
         bottom: h - oy - (14.0 * cs) as i32,
     };
     let mut sel_rects: Vec<RECT> = Vec::new();
+    // 检索命中高亮（预览里那一层浅浅的底）
+    let mut hl_rects: Vec<RECT> = Vec::new();
     match st.pv_kind {
         1 => {
             if let Some((iw, ih, px)) = st.pv_img.as_ref() {
@@ -40351,14 +40440,16 @@ unsafe fn pv_render(st: &mut State) {
                 // ── 代码块：整段折行、铺浅底、逐段画 ──
                 if kind == 6 {
                     let mut j2 = li;
-                    let mut laid: Vec<(usize, Vec<i32>, String)> = Vec::new(); // li, xs, 段文本
+                    // li, 段首字偏移, 段尾字偏移, xs, 段文本 —— 偏移要留着，
+                    // 否则折行后的段落 c0/c1 对不上 xs（选中/预览高亮会画错位置）
+                    let mut laid: Vec<(usize, usize, usize, Vec<i32>, String)> = Vec::new();
                     let mut idx_of: Vec<(usize, char)> = Vec::new();
                     let lh = pv_line_h(dc, f.mono);
                     let max_w = body.right - body.left - 6;
                     while j2 < nlines && st.pv_lines[j2].kind == 6 {
                         let chars: Vec<char> = st.pv_lines[j2].text.chars().collect();
                         for (a, b, xs) in pv_layout_line(dc, f.mono, &chars, body.left + 2, max_w) {
-                            laid.push((j2, xs, chars[a..b].iter().collect()));
+                            laid.push((j2, a, b, xs, chars[a..b].iter().collect()));
                         }
                         idx_of.push((j2, '#'));
                         done += 1;
@@ -40372,9 +40463,7 @@ unsafe fn pv_render(st: &mut State) {
                     let _ = SetBkMode(dc, TRANSPARENT);
                     let _ = SetTextColor(dc, rgb(pal.ink));
                     let mut yy = y;
-                    for (l2, xs, text) in laid {
-                        let c0 = 0usize;
-                        let c1 = st.pv_lines[l2].text.chars().count();
+                    for (l2, c0, c1, xs, text) in laid {
                         if !text.is_empty() {
                             let mut t: Vec<u16> = text.encode_utf16().collect();
                             let mut r = RECT { left: body.left + 2, top: yy, right: body.right, bottom: yy + lh };
@@ -40579,6 +40668,32 @@ unsafe fn pv_render(st: &mut State) {
                     }
                 }
             }
+            // 检索命中高亮：把每个词在可视行里的位置铺一层浅底。
+            // 逐字定位靠 VisLine.xs（长度 = c1-c0+1）；对不上的段直接跳过，宁缺不错位。
+            if !st.pv_hl.is_empty() {
+                for v in vis.iter() {
+                    let src = match override_txt.get(v.li).and_then(|x| x.as_ref()) {
+                        Some(t) => t.as_str(),
+                        None => st.pv_lines.get(v.li).map(|l| l.text.as_str()).unwrap_or(""),
+                    };
+                    let chars: Vec<char> = src.chars().collect();
+                    if v.c1 > chars.len() || v.c1 <= v.c0 || v.xs.len() != v.c1 - v.c0 + 1 {
+                        continue;
+                    }
+                    let seg: Vec<char> = chars[v.c0..v.c1].to_vec();
+                    for (a, b) in hl_spans_chars(&seg, &st.pv_hl) {
+                        let x0 = v.xs[a];
+                        let x1 = v.xs[b].max(x0 + 1);
+                        let top = v.top.max(body.top - 2);
+                        let bottom = (v.top + v.h).min(body.bottom + 2);
+                        let left = (x0 - 1).max(body.left - 8);
+                        let right = (x1 + 1).min(body.right + 8);
+                        if bottom > top && right > left {
+                            hl_rects.push(RECT { left, top, right, bottom });
+                        }
+                    }
+                }
+            }
             st.pv_vis = vis;
             st.pv_override = override_txt;
             st.pv_more = more;
@@ -40609,6 +40724,44 @@ unsafe fn pv_render(st: &mut State) {
                 let _ = SelectObject(dc, ob);
                 let _ = DeleteObject(HGDIOBJ(br.0));
             }
+            // 打开预览后把视口对到第一处命中：命中行已经画出来就按像素精调；
+            // 还没画到就按**实测行距**推算再滚一次（最多三轮）。
+            //（用户点开就是为了看命中，不该让人自己往下翻）
+            if st.pv_hl_pending > 0 {
+                let stage = st.pv_hl_pending;
+                if let Some(tli) = pv_first_match_line(st) {
+                    let max_scroll = (st.pv_total_h - visible).max(0);
+                    let exact = hl_rects
+                        .first()
+                        .map(|r| r.top - body.top + st.pv_scroll);
+                    let want = if let Some(t) = exact {
+                        Some((t - (16.0 * cs) as i32).clamp(0, max_scroll))
+                    } else if stage > 1 && st.pv_overflow {
+                        // 还没画到命中行：pv_total_h 是估算（偏大），不能用；
+                        // 用可视段首尾的实测行距把目标行推出来
+                        st.pv_vis.last().map(|b| {
+                            let bottom = (b.top - body.top + st.pv_scroll) as f32;
+                            let est = bottom
+                                + (tli as f32 - b.li as f32) * pv_line_pitch(st, cs)
+                                - 16.0 * cs;
+                            (est.round() as i32).clamp(0, max_scroll)
+                        })
+                    } else {
+                        None
+                    };
+                    match want {
+                        Some(w) if (w - st.pv_scroll).abs() > 2 => {
+                            st.pv_scroll = w;
+                            st.pv_hl_pending = if exact.is_some() { 0 } else { stage - 1 };
+                            pv_render(st);
+                            return;
+                        }
+                        _ => st.pv_hl_pending = 0,
+                    }
+                } else {
+                    st.pv_hl_pending = 0;
+                }
+            }
         }
         _ => {
             let mut t: Vec<u16> = "这种文件不做内嵌预览，双击直接用默认程序打开".encode_utf16().collect();
@@ -40622,6 +40775,30 @@ unsafe fn pv_render(st: &mut State) {
             let _ = SetBkMode(dc, TRANSPARENT);
             let _ = SetTextColor(dc, rgb(mixc(pal.edge, pal.ink, 0.40)));
             let _ = DrawTextW(dc, &mut t, &mut r, DT_SINGLELINE | DT_CENTER | DT_NOPREFIX);
+        }
+    }
+    // ②.4 检索命中底色：浅底 + 底边一道稍深的线（像编辑器的「查找结果」，
+    // 和选区（更深的墨色块）区分得开）
+    if !hl_rects.is_empty() {
+        let n = (w * h * 4) as usize;
+        let buf = std::slice::from_raw_parts_mut(st.pv_bits as *mut u8, n);
+        let ink = pal.ink;
+        let bar = ((2.0 * cs).round() as i32).max(1);
+        for r in &hl_rects {
+            let (x0, x1) = (r.left.max(0), r.right.min(w));
+            let (y0, y1) = (r.top.max(0), r.bottom.min(h));
+            for y in y0..y1 {
+                let alpha = if y >= r.bottom - bar { 0.26f32 } else { 0.12f32 };
+                for x in x0..x1 {
+                    let o = ((y * w + x) * 4) as usize;
+                    let mix = |c: u8, k: u8| -> u8 {
+                        (c as f32 + (k as f32 - c as f32) * alpha).clamp(0.0, 255.0) as u8
+                    };
+                    buf[o] = mix(buf[o], ink.2);
+                    buf[o + 1] = mix(buf[o + 1], ink.1);
+                    buf[o + 2] = mix(buf[o + 2], ink.0);
+                }
+            }
         }
     }
     // ②.5 选区底色（淡淡的墨色，盖在字上像系统选区）
@@ -40686,6 +40863,15 @@ unsafe fn preview_open(st: &mut State, path: &str) {
         return;
     }
     preview_load(st, path);
+    // 检索词带进预览：点击后直接在正文里高亮，并滚到第一处命中
+    //（用户 2026-12-07：命中内容不该挤在列表的「路径」列，应该进预览看）。
+    st.pv_hl = st
+        .sr_q
+        .split_whitespace()
+        .map(|t| t.to_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    st.pv_hl_pending = if !st.pv_hl.is_empty() && st.pv_kind == 0 { 3 } else { 0 };
     pv_render(st);
     let hwnd = HWND(h as *mut c_void);
     // 贴在检索卡旁边：优先右边，放不下换左边。
@@ -41686,6 +41872,15 @@ fn main() {
                 if let Ok(n) = v.trim().parse::<i32>() {
                     st.pv_scroll = n;
                 }
+            }
+            // 诊断：预览里的检索高亮（空格分隔多个词），和搜索结果点击后同一条路径
+            if let Ok(v) = std::env::var("PIPIE_PV_HL") {
+                st.pv_hl = v
+                    .split_whitespace()
+                    .map(|t| t.to_lowercase())
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                st.pv_hl_pending = if st.pv_hl.is_empty() { 0 } else { 3 };
             }
             for (name, dark) in [("preview_dark", true), ("preview_light", false)] {
                 st.glass_liquid = dark;
