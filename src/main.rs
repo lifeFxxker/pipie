@@ -402,6 +402,10 @@ static LB_MOVED: AtomicBool = AtomicBool::new(false);  // 已越过拖动阈值
 static DRAG_POSTED: AtomicBool = AtomicBool::new(false); // 队列里只留一条拖动通知（防消息风暴）
 static LB_DOWN_X: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static LB_DOWN_Y: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+/// 全局左键按下序号（钩子里只做 fetch_add，纯原子）。
+/// 检索卡的「抢回焦点」拿它当判据：卡片打开后如果用户真的点过鼠标（点别的应用），
+/// 序号就会变 —— 那次失焦是**用户意图**，绝不能把焦点抢回来。
+static LB_DOWN_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// 拖动阈值（px）：按下后移动超过它才算「拖」而不是「点」
 const DRAG_THRESH: f32 = 8.0;
@@ -1078,6 +1082,16 @@ struct State {
     /// 本次打开后是否真的拿到过前台：拿到过 → 之后一失焦就收起；没拿到才补抢
     sr_had_fg: bool,
     sr_fg0: f64,
+    /// 本次打开的绝对时刻：抢焦点的重试只在这之后的一小段窗口内做
+    sr_open_at: f64,
+    /// 打开前的那个前台窗口（= 被我们抢走焦点的应用）。模拟器/游戏会在
+    /// 失去焦点约 1 秒后把自己重新激活抢回去 —— 只有「同一个窗口又抢回来」
+    /// 才算环境行为，才值得抢；用户点了别的窗口就直接收卡。
+    sr_prev_fg: isize,
+    /// 已经抢回前台几次（有界，避免和抢焦点的应用打乒乓）
+    sr_fg_retry: u8,
+    /// 打开时的左键序号：之后序号变了 = 用户点过鼠标，那次失焦算意图，不抢焦点
+    sr_click_seq: u32,
     sr_x: i32,
     sr_y: i32,
     sr_q: String,
@@ -1774,6 +1788,10 @@ impl State {
             sr_shown: false,
             sr_had_fg: false,
             sr_fg0: 0.0,
+            sr_open_at: 0.0,
+            sr_prev_fg: 0,
+            sr_fg_retry: 0,
+            sr_click_seq: 0,
             sr_x: 0,
             sr_y: 0,
             sr_q: String::new(),
@@ -16557,6 +16575,25 @@ unsafe extern "system" fn mouse_hook_impl(code: i32, w: WPARAM, l: LPARAM) -> LR
         return CallNextHookEx(None, code, w, l);
     }
 
+    // ⚠️⚠️ 「用户真的按了左键」的全局序号 —— 必须在**所有状态分支之前**自增。
+    //
+    //    检索卡的失焦看门狗靠它区分两种失焦：
+    //      a) 用户点了别处（点回原来的窗口）→ 该关
+    //      b) 模拟器/游戏把前台抢回去 → 抢回来，别关（见 `sr_fg_refocus`）
+    //    判据就是「左键序号变没变」。
+    //
+    //    以前这行只写在 `MENU_OPEN` 分支里的 `WM_LBUTTONDOWN` 上 —— 检索卡弹出时
+    //    `MENU_OPEN=false`，钩子在下面 `if !MENU_OPEN { ... return CallNextHookEx }`
+    //    就直接放行了，序号**根本不动**。于是 `LB_DOWN_SEQ != sr_click_seq` 恒为假，
+    //    `sr_fg_refocus` 把「用户点回 Chrome」也当成环境抢焦点抢回来，retry 连抢 2 次
+    //    才肯收卡 —— 用户看到的就是「失焦后点别处也关不掉，还跟我抢焦点」
+    //    （2026-12-06 用户报，日志 `search refocus #1/#2` 各隔 1 秒后才有 `search close`）。
+    //
+    //    纯原子自增，符合「钩子线程只做原子操作 + PostMessage」的铁律。
+    if w.0 as u32 == WM_LBUTTONDOWN {
+        LB_DOWN_SEQ.fetch_add(1, Ordering::Relaxed);
+    }
+
     // 卡片是「呼出型」窗口：**点到卡片外面就收起**。
     // ⚠️ 光靠 `WM_ACTIVATE` 不够 —— 常驻模式下轮盘（`WS_EX_NOACTIVATE` + 置顶）一直浮着，
     //    点到轮盘、桌面、任务栏都不会让卡片失活，用户看到的就是「失焦了也不关」
@@ -16742,6 +16779,7 @@ unsafe extern "system" fn mouse_hook_impl(code: i32, w: WPARAM, l: LPARAM) -> LR
                 LB_DOWN_Y.store(p.y as isize, Ordering::Relaxed);
                 LB_MOVED.store(false, Ordering::Relaxed);
                 LB_DOWN.store(true, Ordering::Relaxed);
+                // `LB_DOWN_SEQ` 的自增已经提到函数最开头（跨状态），这里不再自增。
             }
         }
         WM_LBUTTONUP => {
@@ -19775,6 +19813,19 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                             None => {} // 已在改名态，点别处放弃编辑 → 继续往下
                         }
                     }
+                    // 每次点击留一行判定依据：出「点了没反应」时能直接看出是
+                    // 点空了（hit_app=None）、还是入场动画吞了（entering）、还是别的。
+                    clip_log(&format!(
+                        "ring click x={} y={} hit_app={:?} chip={:?} active={:?} entering={} ent_age={:.2} settled={}",
+                        x,
+                        y,
+                        st.hit_app,
+                        st.hover_chip,
+                        st.active_app,
+                        st.entering as u8,
+                        now_s() - st.ent0,
+                        !entry_not_settled(st)
+                    ));
                     if st.hover_chip.is_some() || st.hit_app.is_some() {
                         // 只有真正点在「外环 chip」或「内环应用图标」上才执行。
                         // 旧逻辑用 st.active_app.is_some() 判定，但 active_app 是粘性的
@@ -28123,6 +28174,7 @@ unsafe fn clip_snap_bg(st: &mut State, x: i32, y: i32) {
     // ⚠️ 必须先等一帧合成：上一张卡 / 轮盘刚刚 SW_HIDE，DWM 还没撤下去的话
     //    会被抓进毛玻璃底，连续打开时颜色就会忽深忽浅。
     let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+    let t_dwm = t0.elapsed().as_millis();
     let n = (card_win_w() * card_win_h() * 4) as usize;
     let mut raw = Vec::new();
     let sdc = GetDC(None);
@@ -28135,6 +28187,7 @@ unsafe fn clip_snap_bg(st: &mut State, x: i32, y: i32) {
     }
     let _ = DeleteObject(HGDIOBJ(bmp.0));
     let _ = DeleteDC(mdc);
+    let t_blt = t0.elapsed().as_millis();
     if raw.len() != n {
         return;
     }
@@ -28149,13 +28202,17 @@ unsafe fn clip_snap_bg(st: &mut State, x: i32, y: i32) {
     let mut bg = blur_glass_rect(&raw, card_win_w() as usize, card_win_h() as usize);
     clip_frost_tint(st, &mut bg);
     let ms = t0.elapsed().as_millis();
+    let (t_blur, t_tint) = (ms, ms - t_blt);
     if ms > CAP_SLOW_MS {
         let n = SLOW_HITS.fetch_add(1, Ordering::Relaxed) + 1;
+        // 拆开记：dwm=DwmFlush 等一帧合成，blt=BitBlt 抓屏，blur=模糊+调色。
+        // 只有知道哪一段贵，才谈得上优化（用户 2026-12-06 报「第一次点检索不弹窗」）。
+        let seg = format!("dwm {t_dwm} blt {} blur {t_tint}", t_blt - t_dwm);
         if n >= 2 {
             CAP_SLOW.store(true, Ordering::Relaxed);
-            clip_log(&format!("snap_bg SLOW {ms}ms #{n} -> 本次运行退回纸面"));
+            clip_log(&format!("snap_bg SLOW {ms}ms #{n} ({seg}) -> 本次运行退回纸面"));
         } else {
-            clip_log(&format!("snap_bg SLOW {ms}ms #1 -> 这次先用纸面，先不全局降级"));
+            clip_log(&format!("snap_bg SLOW {ms}ms #1 ({seg}) -> 这次先用纸面，先不全局降级"));
         }
         return;
     }
@@ -37108,6 +37165,81 @@ unsafe fn sr_ime_place(st: &State, hwnd: HWND) {
     let _ = ImmReleaseContext(hwnd, himc);
 }
 
+/// 失焦看门狗的统一判据：卡片必须**真的显示过一小会儿**才算「真失焦」。
+///
+/// ⚠️⚠️ `ShowWindow` 会给「显示了但没被激活」的窗口补发一条 `WM_ACTIVATE(WA_INACTIVE)`
+/// —— 那是「刚显示」的通知，不是「用户点走了」。以前 `WM_ACTIVATE` 那条分支没做宽限，
+/// 于是这条消息把刚弹出的卡当场关掉：用户点检索 → 窗口显示又立刻隐藏 → 看着就是「没反应」，
+/// 再点一次（这次抓屏/字体都热了，几百毫秒的阻塞没了，时序变了）才正常弹出来。
+/// 2026-12-06 用户报「第一次点检索不弹窗，第二次才弹」，用 `WM_APP_SROPEN` 探针现场复现。
+///
+/// ① 前 `CARD_FG_GRACE`(0.45s) 一律不算失焦；
+/// ② 一次都没拿到过前台（`sr_had_fg=false`）时宽限放到 1.2s —— 抢前台偶尔要慢一拍；
+/// ③ **但用户真按过左键（点的是别处）就立刻算失焦**，一秒都不等。
+///    宽限本来是挡 `ShowWindow` 补发的那条 `WA_INACTIVE`，而那条**不伴随鼠标点击**，
+///    所以「左键序号变了」是比时间更准的信号。没有这条的话，点别处要等
+///    0.45~1.2s 卡才消失，手感是「点了没反应」（用户 2026-12-06 报「无法关闭」的
+///    另一半原因：等宽限期间它还顺手把焦点抢回去）。
+fn sr_fg_maybe_lost(st: &State, hwnd: HWND) -> bool {
+    // 卡内的点击会在 `WM_LBUTTONDOWN` 里把 `sr_click_seq` 重新对齐，所以这里
+    // 「不相等」= 那一下点在卡外面 = 用户要收起。
+    //
+    // ⚠️ 必须再叠一条「前台已经不是自己」：钩子回调（自增序号）和卡窗口收到
+    //    `WM_LBUTTONDOWN`（对齐序号）之间隔着一次消息投递，250ms 的看门狗 timer
+    //    有可能正好插在中间 —— 那时点的是卡内、序号却已经不等 → 会把卡误关。
+    //    叠上 fg 判据后：点卡内 fg 还是自己 → 不误判；点别处 fg 一定已经跑了。
+    if LB_DOWN_SEQ.load(Ordering::Relaxed) != st.sr_click_seq
+        && unsafe { GetForegroundWindow() } != hwnd
+    {
+        return true;
+    }
+    let age = unsafe { now_s() } - st.sr_fg0;
+    let grace = if st.sr_had_fg { CARD_FG_GRACE } else { 1.2 };
+    age > grace
+}
+
+/// 失焦了要不要「抢回来」而不是直接收卡。返回 true = 已经抢回，别关。
+///
+/// 模拟器/游戏（用户这台机器上是 LDPlayer）在我们抢走前台约 1 秒后，会把自己
+/// 重新激活一次把焦点抢回去 —— 实测只抢一次，抢回来之后就不再抢。
+/// 判据必须收紧，否则会跟用户抢焦点：
+/// ① 只在**刚打开 2s 内**（再晚的失焦基本都是用户点了别处）；
+/// ② 抢回去的必须是 `sr_prev_fg`（打开前那个窗口），换成别的窗口 = 用户主动切走；
+/// ③ 最多抢 2 次；
+/// ④ **用户这期间按过左键就绝不抢**（`LB_DOWN_SEQ` 变了）。
+///
+/// ⚠️⚠️ ④ 曾经恒为假（自增写在 `MENU_OPEN` 分支里，卡片开着时根本走不到），
+/// 于是「用户点回原窗口」被当成环境抢焦点，连抢 2 次才收卡 → 用户报
+/// 「失焦后无法关闭」（2026-12-06）。自增已提到钩子最开头。
+///
+/// ⚠️ 抢回来之后**不要**重置 `sr_fg0`：抢失败（Windows 前台锁）时若重置了宽限，
+/// 下一轮要再等 0.45s 才判，retry 又只能再等 1 秒，卡片会多赖 2 秒；
+/// 不重置的话，抢成功的下一 tick 就是 `fg == hwnd`（`sr_had_fg=true`，不关），
+/// 抢失败则当场判死收卡。两条路都对，且都不会拖。
+unsafe fn sr_fg_refocus(st: &mut State, hwnd: HWND) -> bool {
+    let fg = GetForegroundWindow();
+    if now_s() - st.sr_open_at > 2.0
+        || st.sr_fg_retry >= 2
+        || st.sr_prev_fg == 0
+        || fg.0 as isize != st.sr_prev_fg
+        // 打开后用户真的按过左键（点的是别的地方，卡片内的点击会重新对齐序号）
+        // → 这次失焦是意图，别抢
+        || LB_DOWN_SEQ.load(Ordering::Relaxed) != st.sr_click_seq
+    {
+        return false;
+    }
+    st.sr_fg_retry += 1;
+    focus_window(hwnd);
+    clip_log(&format!(
+        "search refocus #{} fg={} seq={}/{}",
+        st.sr_fg_retry,
+        win_class_name(fg),
+        LB_DOWN_SEQ.load(Ordering::Relaxed),
+        st.sr_click_seq
+    ));
+    true
+}
+
 unsafe fn open_search(st: &mut State) {
     let h = SEARCH_HWND.load(Ordering::SeqCst);
     if h == 0 || st.sr_shown || !st.sr_on {
@@ -37162,7 +37294,27 @@ unsafe fn open_search(st: &mut State) {
     st.sr_y = (sh - card_win_h()) / 2;
     let _ = SetWindowPos(hwnd, None, st.sr_x, st.sr_y, card_win_w(), card_win_h(), SWP_NOZORDER);
     clip_snap_bg(st, st.sr_x, st.sr_y);
+    // ⚠️⚠️ 失焦宽限必须从「窗口真的可见」起算，不能从 open_search 开头起算。
+    //    `clip_snap_bg` 冷启动要 300~400ms（DwmFlush+BitBlt+模糊），这段是同步阻塞的；
+    //    若 `sr_fg0` 还是开头那个值，等 ShowWindow 同步派发的 WM_ACTIVATE(WA_INACTIVE)
+    //    进来时 `now - sr_fg0` 已经超过 CARD_FG_GRACE(0.45s) → 看门狗当场把刚显示的卡关掉，
+    //    用户看到的就是「点检索没反应」，再点一次（这次抓屏是热的、几十毫秒）才弹出来。
+    //    （2026-12-06 用户报，用 WM_APP_SROPEN 探针现场复现：snap_bg SLOW 378ms → close act age=0.45）
+    st.sr_fg0 = now_s();
+    st.sr_open_at = st.sr_fg0;
+    st.sr_fg_retry = 0;
+    st.sr_click_seq = LB_DOWN_SEQ.load(Ordering::Relaxed);
+    // 记下「被我们抢走焦点的那个窗口」：必须在 ShowWindow **之前**取 ——
+    // ShowWindow 会同步激活我们的窗口，取晚了拿到的就是自己。
+    let pf = GetForegroundWindow();
+    st.sr_prev_fg = if pf == hwnd { 0 } else { pf.0 as isize };
     let _ = ShowWindow(hwnd, SW_SHOW);
+    // ShowWindow 会同步派发 WM_ACTIVATE/WM_SHOWWINDOW，里面可能已经把卡关了；
+    // 这时后面的 focus/渲染全都不该再跑（否则日志写「search open fg=true」而窗口其实是隐藏的）。
+    if !st.sr_shown {
+        clip_log("search open aborted (closed during ShowWindow)");
+        return;
+    }
     focus_window(hwnd);
     st.sr_had_fg = GetForegroundWindow() == hwnd;
     clip_log(&format!(
@@ -37391,6 +37543,9 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         }
         WM_LBUTTONDOWN => {
             let st = state_of(hwnd);
+            // 点在卡片上 = 用户正在用卡片 → 重新对齐左键序号，
+            // 这样之后若又被应用抢焦点，仍然可以抢回来（见 sr_fg_refocus）
+            st.sr_click_seq = LB_DOWN_SEQ.load(Ordering::Relaxed);
             let (x, y) = (lx(), ly());
             // 筛选面板：先吃点击（点条目生效 / 点热区外才收起）
             if st.sr_fopen {
@@ -38228,7 +38383,7 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 TIMER_SR_FG => {
                     if std::env::var_os("PIPIE_KEEP_CARDS").is_some() {
                         // 测试沙箱
-                    } else if st.sr_shown && now_s() - st.sr_fg0 > CARD_FG_GRACE {
+                    } else if st.sr_shown && sr_fg_maybe_lost(st, hwnd) {
                         let fg = GetForegroundWindow();
                         let pvh = PV_HWND.load(Ordering::SeqCst);
                         let fg_is_pv = pvh != 0 && fg.0 as isize == pvh;
@@ -38241,13 +38396,17 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                             // WA_INACTIVE，那道门槛是技术保护、不是体验宽限。
                             // 鼠标停在卡/预览上 = 用户正在用，不收。
                             if !sr_cursor_on_cards(st, hwnd) {
-                                clip_log(&format!(
-                                    "search close fg cls={} on_card=0 pv={} age={:.2}",
-                                    win_class_name(fg),
-                                    st.pv_shown as u8,
-                                    now_s() - st.sr_fg0
-                                ));
-                                close_search(st);
+                                if sr_fg_refocus(st, hwnd) {
+                                    // 环境抢焦点（模拟器/游戏），已经抢回来 → 不关
+                                } else {
+                                    clip_log(&format!(
+                                        "search close fg cls={} on_card=0 pv={} age={:.2}",
+                                        win_class_name(fg),
+                                        st.pv_shown as u8,
+                                        now_s() - st.sr_fg0
+                                    ));
+                                    close_search(st);
+                                }
                             }
                         }
                     }
@@ -38269,17 +38428,24 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             if (w.0 & 0xFFFF) as u32 == WA_INACTIVE
                 && std::env::var_os("PIPIE_KEEP_CARDS").is_none()
             {
-                if st.sr_shown {
+                if st.sr_shown && sr_fg_maybe_lost(st, hwnd) {
                     // 同 TIMER_SR_FG：焦点一走就收（外层 CARD_FG_GRACE 门槛已挡住
                     // ShowWindow 同步送的 WA_INACTIVE），鼠标在卡/预览上不收。
+                    // ⚠️⚠️ 这道门槛以前**只在注释里**、代码里没有 —— `ShowWindow` 给
+                    //    非激活窗口补发的那条 `WA_INACTIVE` 会把刚显示的卡当场关掉，
+                    //    表现就是「点检索没反应，再点一次才出来」（2026-12-06 用户报）。
                     if !sr_cursor_on_cards(st, hwnd) {
-                        clip_log(&format!(
-                            "search close act cls={} on_card=0 pv={} age={:.2}",
-                            win_class_name(GetForegroundWindow()),
-                            st.pv_shown as u8,
-                            now_s() - st.sr_fg0
-                        ));
-                        close_search(st);
+                        if sr_fg_refocus(st, hwnd) {
+                            // 环境抢焦点 → 已抢回，不关
+                        } else {
+                            clip_log(&format!(
+                                "search close act cls={} on_card=0 pv={} age={:.2}",
+                                win_class_name(GetForegroundWindow()),
+                                st.pv_shown as u8,
+                                now_s() - st.sr_fg0
+                            ));
+                            close_search(st);
+                        }
                     }
                 }
             }

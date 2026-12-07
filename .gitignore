@@ -14,6 +14,12 @@ _*.txt
 _*.ini
 # 测试沙箱（里面是真·开发者 settings.ini，绝不能进发布提交）
 tools/_*/
+# tools/ 下划线前缀 = 一次性实验产物（对照稿、抽出来改的代码片段、dump）
+tools/_*.out
+tools/_*.rs
+tools/_*.py
+tools/_*.json
+tools/_*.txt
 
 # ── One-off mock / patch helpers (not part of the shipped tool) ──
 mock_*.py
@@ -66,6 +72,9 @@ design/patch*.py
 
 # ── Local dev memory / private notes (never public) ──
 .workbuddy/
+.sisyphus/
+# 宣传素材（剪辑工程、成片、抽帧，几个 GB，只留在本地）
+/promo/
 
 # ── Duplicate / leftover project copies ──
 radial-launcher*/

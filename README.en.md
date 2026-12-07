@@ -9,7 +9,7 @@
 
 **English · [简体中文](README.md)**
 
-A cursor-centred radial launcher for Windows. Press a mouse side button and the ring opens at the pointer; hover an app and its windows fan out beside it, with live previews. One file, no runtime, no installer.
+A cursor-centred radial launcher for Windows. Press a mouse side button and the ring opens at the pointer; hover an app and its windows fan out beside it, with live previews. Clipboard history, sticky notes and a full-disk search ride on the same ring. One file, no runtime, no installer.
 
 ## Demo
 
@@ -19,15 +19,16 @@ Hover an app to fan out its windows; drag an inner-ring icon to reorder.
 
 ## Resource usage
 
-Measured on Windows 11 (build 26200), i3-12100F (4C/8T), 16 GB RAM, release build of `PiPie.exe` (745 KB).
+Measured on Windows 11 (build 26200), i3-12100F (4C/8T), 16 GB RAM, release build of `PiPie.exe` (3.6 MB).
 
 | State | CPU | Memory (working set) | Commit | Handles | Threads |
 | --- | --- | --- | --- | --- | --- |
-| Idle (tray only, 20 s average) | 0.01% | 0.2 MB | 11.4 MB | 370 | 13 |
+| Idle (tray only, 20 s average) | 0.01% | 11.0 MB | 27.9 MB | 554 | 6 |
 | Ring open (5 s average) | 2.15% | 4.9 MB | 13.1 MB | 366 | 12 |
 
 - CPU is a share of the whole machine, not of one core.
-- The 0.2 MB idle working set is because the app hands its pages back to the OS while hidden (`SetProcessWorkingSetSize`). The real footprint is the 11.4 MB commit; the cost is one minor page-in on the first summon.
+- The idle row is measured on v1.3.8: the process keeps the full-disk filename index (~890k entries on this machine, mmap) and the pinyin dictionary resident, so it sits above the 11.4 MB commit of the 1.0 build. That is what makes search instant.
+- The ring-open row is from v1.0.2 (the 745 KB build) and is only an order-of-magnitude reference; the binary has since grown to 3.6 MB and that row has not been re-measured.
 - The 2% while open comes from software rendering and sampling the desktop behind the glass — frames are redrawn continuously.
 
 ## Features
@@ -36,8 +37,13 @@ Measured on Windows 11 (build 26200), i3-12100F (4C/8T), 16 GB RAM, release buil
 - **Two rings** — apps on the inner ring, their open windows as capsules on the outer ring, hugging the app instead of scattering around the circle.
 - **Live window previews** — DWM thumbnails, including the last frame of a minimised window. Not screenshots.
 - **Drag to pin** — shortcuts, `.exe` files, folders and files can be dropped on the inner ring; reorder, rename and remove in the same view.
-- **Up to 24 apps** — the inner ring shows 12 at a time; scroll the wheel to keep going, tiles cross-fade at the seam.
-- **One file, no dependencies** — a 745 KB `PiPie.exe`. No .NET, no runtime.
+- **Up to 50 apps** — the inner ring shows 12 at a time; scroll the wheel to keep going, tiles cross-fade at the seam.
+- **Clipboard history** — text, images and files; click one to put it back on the clipboard. Number keys pick directly, the wheel pages, and it searches.
+- **Sticky notes** — multi-page Markdown notes with todos, bold, lists, rules and inline images; undo/redo, and IME typing just works.
+- **Full-disk search** — a built-in filename index; pinyin initials work. Results come in a four-column table you can multi-select, sort by column and reveal in Explorer.
+- **File preview** — Markdown, Word, PDF and images open on the right side of the results, no external app needed.
+- **A talking centre avatar** — every hint comes out of its speech bubble, and it gets nervous when you drag a tile toward the edge. Click it to dress it up (34 hats, glasses and blush, stackable) or drop in your own image or GIF.
+- **One file, no dependencies** — a 3.6 MB `PiPie.exe`. No .NET, no runtime.
 - **Several ways to summon** — mouse side button by default; middle button, long right-press, or a recorded key combo.
 
 ## Screenshots
@@ -76,6 +82,8 @@ python package.py          # -> dist/pipie-v<version>-win64.zip
 - **Adopt a window** — drag a window onto the ring to attach it to its app.
 - **Preview** — hover an app to fan out its windows; hover a capsule for a live thumbnail.
 - **Scroll** — once there are more apps than one screen, the wheel moves the inner ring, one tile per notch.
+- **Cards** — the built-in Clipboard, Notes and Search tiles open their cards; `Esc` or a click outside closes them. `Enter` previews a search result, `Ctrl+Enter` always does.
+- **Dress-up** — click the centre avatar and the inner ring turns into decorations; click once to wear, again to take off.
 - **Settings** — right-click the tray icon → Settings.
 
 ## Configuration
