@@ -1124,6 +1124,9 @@ struct State {
     sr_ftime: u8,
     sr_fsize: u8,
     sr_fscope: u8,
+    /// 自定义检索范围（设置页「检索」页可多选目录；空 = 检索全盘）。
+    /// 只影响检索结果的过滤，不缩索引 —— 改完立刻生效，不用重建。
+    sr_roots: Vec<String>,
     sr_hits: Vec<FileHit>,
     sr_rows: Vec<SrRow>,
     /// 排序方式：0 相关度 / 1 时间 / 2 名称 / 3 大小 / 4 路径
@@ -1820,7 +1823,7 @@ impl State {
             sr_ftime: 0,
             sr_fsize: 0,
             sr_fscope: 0,
-            sr_hits: Vec::new(),
+            sr_roots: Vec::new(),            sr_hits: Vec::new(),
             sr_rows: Vec::new(),
             sr_sort: 0,
             sr_sort_dir: false,
@@ -12960,6 +12963,7 @@ fn default_ini() -> String {
 /// 从 INI 读设置开关。dark= 现在是 0 亮 / 1 暗 / 2 跟随系统（旧值 0/1 完全兼容）。
 unsafe fn read_persistent(st: &mut State) {
     if let Ok(txt) = std::fs::read_to_string(&st.ini_path) {
+        st.sr_roots.clear(); // 每个 `sr_root=` 一行，可多行
         for line in txt.lines() {
             let l = line.trim();
             let get = |p: &str| l.strip_prefix(p).map(|v| v.trim().to_string());
@@ -13044,6 +13048,14 @@ unsafe fn read_persistent(st: &mut State) {
                 st.sr_click_preview = v != "0";
             } else if let Some(v) = get("sr_app=") {
                 st.sr_app = v.parse::<u8>().unwrap_or(0).min(2);
+            } else if let Some(v) = get("sr_root=") {
+                // 自定义检索范围：一条一个目录，可多行；空 = 全盘
+                if !v.is_empty() {
+                    let p = v.trim_matches('"').trim().to_string();
+                    if !p.is_empty() && !st.sr_roots.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
+                        st.sr_roots.push(p);
+                    }
+                }
             } else if let Some(v) = get("note_app=") {
                 st.note_app = v.parse::<u8>().unwrap_or(0).min(2);
             } else if let Some(v) = get("note_page=") {
@@ -18342,6 +18354,16 @@ unsafe fn trim_working_set() {
     let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
 }
 
+/// 后台重活（索引合并/整份写盘/整盘重建）干完就把工作集还回去。
+/// 谁吃上去谁退 —— 不靠「菜单收起 TRIM_AFTER 秒后那一趟」：常驻几天不呼出轮盘的
+/// 机器上那趟永远等不到，于是任务管理器里就一直挂着索引那 90MB。
+fn trim_if_idle() {
+    if MENU_OPEN.load(Ordering::Relaxed) || DRAG_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    unsafe { trim_working_set(); }
+}
+
 unsafe fn close_menu_now(st: &mut State) {
     MENU_OPEN.store(false, Ordering::SeqCst);
     st.upd_only = false;
@@ -20762,6 +20784,9 @@ enum Ctl {
     SearchOn,
     /// 检索页「立即重建索引」
     IdxRebuild,
+    /// 检索页「检索范围」：选择目录 / 清空（恢复全盘）
+    SrRootsPick,
+    SrRootsClear,
 }
 
 // ── 检索页：目前只有一张「点击预览」开关卡 ──
@@ -20785,6 +20810,31 @@ fn idx_rebuild_btn_rect() -> RECT {
 }
 fn idx_rebuild_tip_rect() -> RECT {
     RECT { left: S_X0 + 200, top: S_LIST_TOP + CLIP_CARD_H + 14, right: S_X1, bottom: S_LIST_TOP + CLIP_CARD_H + 14 + 36 }
+}
+
+// ── 检索页「检索范围」卡：可多选目录，没设置 = 全盘 ──
+const SR_ROOTS_CARD_H: i32 = 56;
+/// 卡顶 = 「立即重建索引」那一行（+14 起，高 36）下面再空 22
+const SR_ROOTS_TOP: i32 = S_LIST_TOP + CLIP_CARD_H + 14 + 36 + 22;
+fn sr_roots_card_rect() -> RECT {
+    RECT { left: S_X0, top: SR_ROOTS_TOP, right: S_X1, bottom: SR_ROOTS_TOP + SR_ROOTS_CARD_H }
+}
+fn sr_roots_pick_rect() -> RECT {
+    let c = sr_roots_card_rect();
+    RECT {
+        left: c.right - 14 - 88,
+        top: c.top + (SR_ROOTS_CARD_H - 30) / 2,
+        right: c.right - 14,
+        bottom: c.top + (SR_ROOTS_CARD_H + 30) / 2,
+    }
+}
+fn sr_roots_clear_rect() -> RECT {
+    let p = sr_roots_pick_rect();
+    RECT { left: p.left - 8 - 56, top: p.top, right: p.left - 8, bottom: p.bottom }
+}
+fn sr_roots_line_rect() -> RECT {
+    let c = sr_roots_card_rect();
+    RECT { left: S_X0 + 2, top: c.bottom + 8, right: S_X1, bottom: c.bottom + 28 }
 }
 
 unsafe fn s_paint_search(st: &mut State, dc: HDC, pal: &Pal) {
@@ -20823,6 +20873,43 @@ unsafe fn s_paint_search(st: &mut State, dc: HDC, pal: &Pal) {
     g_text(dc, &label, bb, mixc(pal.ink, pal.paper, if building { 0.5 } else { 0.0 }), st.sf_body, true);
     g_text(dc, "后台整盘重新扫描，建立期间也能正常搜索",
         idx_rebuild_tip_rect(), mixc(pal.paper, pal.ink, 0.45), st.sf_small, false);
+
+    // ── 检索范围：可多选目录；空 = 全盘 ──
+    // 只过滤结果、不缩索引 —— 改完立刻生效，不用等重建（用户 2026-12-08）
+    let rc = sr_roots_card_rect();
+    g_rrect(
+        dc,
+        rc,
+        12,
+        mixc(pal.paper, pal.ink, 0.03),
+        Some(mixc(pal.paper, pal.ink, 0.12)),
+        2,
+    );
+    g_text(dc, "检索范围",
+        RECT { left: rc.left + 14, top: rc.top + 8, right: rc.left + 100, bottom: rc.top + 30 },
+        pal.ink, st.sf_body, false);
+    let sub = if st.sr_roots.is_empty() {
+        String::from("未设置：检索全盘")
+    } else {
+        format!("只在选中的 {} 个目录里检索", st.sr_roots.len())
+    };
+    g_text(dc, &sub,
+        RECT { left: rc.left + 14, top: rc.top + 30, right: sr_roots_clear_rect().left - 10, bottom: rc.top + 50 },
+        mixc(pal.paper, pal.ink, 0.45), st.sf_small, false);
+    let pb = sr_roots_pick_rect();
+    let hp = hov(st, Ctl::SrRootsPick);
+    g_rrect(dc, pb, S_PILL_H / 2, mixc(pal.paper, pal.ink, 0.06 * hp),
+        Some(mixc(mixc(pal.paper, pal.ink, 0.14), pal.edge, hp)), 2);
+    g_text(dc, "选择目录", pb, mixc(mixc(pal.paper, pal.ink, 0.55), pal.ink, hp), st.sf_small, true);
+    if !st.sr_roots.is_empty() {
+        let cb = sr_roots_clear_rect();
+        let hc = hov(st, Ctl::SrRootsClear);
+        g_rrect(dc, cb, S_PILL_H / 2, mixc(pal.paper, pal.ink, 0.06 * hc),
+            Some(mixc(mixc(pal.paper, pal.ink, 0.14), pal.edge, hc)), 2);
+        g_text(dc, "清空", cb, mixc(mixc(pal.paper, pal.ink, 0.55), pal.ink, hc), st.sf_small, true);
+        g_text(dc, &st.sr_roots.join("  ·  "), sr_roots_line_rect(),
+            mixc(pal.paper, pal.ink, 0.40), st.sf_small, false);
+    }
 }
 
 // ══ 交互页几何（绘制与命中共用，别写第二份）══
@@ -23210,6 +23297,13 @@ fn s_hit(st: &State, x: i32, y: i32) -> Ctl {
             if in_rect(idx_rebuild_btn_rect(), x, y) {
                 return Ctl::IdxRebuild;
             }
+            // 胶囊按钮优先于卡片本身（卡不响应点击，只做展示）
+            if !st.sr_roots.is_empty() && in_rect(sr_roots_clear_rect(), x, y) {
+                return Ctl::SrRootsClear;
+            }
+            if in_rect(sr_roots_pick_rect(), x, y) {
+                return Ctl::SrRootsPick;
+            }
         }
         2 => {
             // 底部三张独立的「默认应用」卡先判：它们在 `S_LIST_BOT` 之下，
@@ -23884,8 +23978,37 @@ unsafe fn s_click(st: &mut State, hwnd: HWND, x: i32, y: i32) {
             unsafe { sr_set_on(st, !st.sr_on) };
             setup_kick(st, hwnd);
         }
-        Ctl::IdxRebuild => {
-            if !SR_BUILDING.swap(true, Ordering::SeqCst) {
+        // 检索范围：多选目录追加进去（同一目录去重）；清空 = 恢复全盘
+        Ctl::SrRootsPick => {
+            let picked = unsafe { pick_folders() };
+            if !picked.is_empty() {
+                for p in picked {
+                    if !st.sr_roots.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
+                        st.sr_roots.push(p);
+                    }
+                }
+                unsafe { save_settings(st) };
+                if st.sr_shown {
+                    unsafe {
+                        sr_apply(st);
+                        search_present(st);
+                    }
+                }
+            }
+            setup_kick(st, hwnd);
+        }
+        Ctl::SrRootsClear => {
+            st.sr_roots.clear();
+            unsafe { save_settings(st) };
+            if st.sr_shown {
+                unsafe {
+                    sr_apply(st);
+                    search_present(st);
+                }
+            }
+            setup_kick(st, hwnd);
+        }
+        Ctl::IdxRebuild => {            if !SR_BUILDING.swap(true, Ordering::SeqCst) {
                 SR_SCANNED.store(0, Ordering::SeqCst);
                 std::thread::spawn(|| {
                     let (fresh, _st) = unsafe { idx_build_all() };
@@ -24450,6 +24573,10 @@ unsafe fn save_settings(st: &State) {
     out.push_str(&format!("sr_preview={}\r\n", b(st.sr_click_preview)));
     out.push_str(&format!("search={}\r\n", b(st.sr_on)));
     out.push_str(&format!("sr_ring_pos={}\r\n", st.sr_ring_pos));
+    // 自定义检索范围：一条一个目录（顺序即用户添加顺序）
+    for r in st.sr_roots.iter() {
+        out.push_str(&format!("sr_root={}\r\n", r));
+    }
     out.push_str(&format!("decor={}\r\n", st.decor.join(",")));
     out.push_str(&format!("avatar={}\r\n", b(st.avatar_on)));
     out.push_str(&format!("note_app={}\r\n", st.note_app));
@@ -24907,6 +25034,75 @@ unsafe fn pick_folder() -> Option<String> {
     } else {
         Some(s)
     }
+}
+
+/// 选**多个文件夹**（`FOS_ALLOWMULTISELECT`）—— 设置页「检索范围」用。
+/// 和 `pick_folder` 是同一个对话框，只是多勾一条多选；返回用户勾选的全部目录。
+unsafe fn pick_folders() -> Vec<String> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::{
+        FileOpenDialog, IFileOpenDialog, FOS_ALLOWMULTISELECT, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR,
+        FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+    };
+    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    let mut out: Vec<String> = Vec::new();
+    let dlg: IFileOpenDialog = match CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) {
+        Ok(d) => d,
+        Err(_) => return out,
+    };
+    let _ = dlg.SetOptions(
+        FOS_PICKFOLDERS | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR,
+    );
+    if dlg.Show(None).is_err() {
+        return out; // 用户取消
+    }
+    let items = match dlg.GetResults() {
+        Ok(v) => v,
+        Err(_) => return out,
+    };
+    let n = items.GetCount().unwrap_or(0);
+    for i in 0..n {
+        if let Ok(it) = items.GetItemAt(i) {
+            if let Ok(ps) = it.GetDisplayName(SIGDN_FILESYSPATH) {
+                if let Ok(s) = ps.to_string() {
+                    if !s.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(&s)) {
+                        out.push(s);
+                    }
+                }
+                CoTaskMemFree(Some(ps.0 as *const _));
+            }
+        }
+    }
+    out
+}
+
+/// 目录前缀归一：小写、统一 `\`、去尾部斜杠（盘符根 `d:\` 保留），只用于比较。
+fn sr_root_key(p: &str) -> String {
+    let mut s = p.trim().replace('/', "\\").to_lowercase();
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    s
+}
+
+/// `path` 是否落在某个目录内 —— 按**目录边界**判断（`D:\work` 不能命中 `D:\workshop`）。
+/// `roots` 为空 = 没设置范围 = 全盘，一律算命中。
+fn sr_in_roots(path: &str, roots: &[String]) -> bool {
+    if roots.is_empty() {
+        return true;
+    }
+    let mut p = path.replace('/', "\\").to_lowercase();
+    while p.len() > 3 && p.ends_with('\\') {
+        p.pop();
+    }
+    roots.iter().any(|r| {
+        if r.ends_with('\\') {
+            p.starts_with(r.as_str()) // 盘符根
+        } else {
+            p == *r || (p.starts_with(r.as_str()) && p.as_bytes().get(r.len()) == Some(&b'\\'))
+        }
+    })
 }
 
 // ── 超采样渲染管线 ──
@@ -33636,8 +33832,22 @@ pub fn idx_save(idx: &FileIdx) -> std::io::Result<()> {
             *cur += data.len();
             Ok(())
         };
-        let u32v = |v: &[u32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
-        let u16v = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        // 精确容量：flat_map(...).collect 的 size_hint 不可靠，扩容时峰值能到 2 倍，
+        // 88 万条 × 4B 的段一次就是几 MB 的额外占用。
+        let u32v = |v: &[u32]| {
+            let mut o = Vec::with_capacity(v.len() * 4);
+            for x in v {
+                o.extend_from_slice(&x.to_le_bytes());
+            }
+            o
+        };
+        let u16v = |v: &[u16]| {
+            let mut o = Vec::with_capacity(v.len() * 2);
+            for x in v {
+                o.extend_from_slice(&x.to_le_bytes());
+            }
+            o
+        };
         wsec(&mut f, 0, &u32v(&dir_off), &mut cur)?;
         wsec(&mut f, 1, &u16v(&dir_len), &mut cur)?;
         wsec(&mut f, 2, &dir_bytes, &mut cur)?;
@@ -34848,6 +35058,8 @@ fn idx_sync_worker() {
                 body_patch(&dirs);
             }
             IDX_SYNCING.store(false, Ordering::SeqCst);
+            // 整盘重建刚在堆上铺过一套完整索引，还回去
+            trim_if_idle();
             unsafe { post(WM_APP_IDXSYNCED, 0, 0); }
             return;
         }
@@ -36377,8 +36589,10 @@ fn search_index_unload() {
         let h = SEARCH_HWND.load(Ordering::SeqCst);
         let still_hidden = h == 0 || !unsafe { IsWindowVisible(HWND(h as *mut c_void)) }.as_bool();
         if still_hidden && SR_LOADED.load(Ordering::SeqCst) {
-            // 有未落盘改动：合并两源写盘（不重映射，反正要卸载）
-            if IDX_UNSAVED.load(Ordering::SeqCst) {
+            // 有未落盘改动：合并两源写盘（不重映射，反正要卸载）。
+            // 但小改动不写 —— 卸载本来是为了省内存，先花 150MB 重建一遍 90MB 索引
+            // 等于白折腾；dirty_dirs.txt 里已经记着，下次装载/重启回放补。
+            if IDX_UNSAVED.load(Ordering::SeqCst) && !idx_small_change_only(unix_now() as u64) {
                 let _ = idx_store_save(false);
             }
             store_clear();
@@ -36391,7 +36605,7 @@ fn search_index_unload() {
             }
         }
         SR_UNLOADING.store(false, Ordering::SeqCst);
-        unsafe { trim_working_set(); }
+        trim_if_idle();
     });
 }
 
@@ -36409,11 +36623,51 @@ fn idx_maybe_save_async() {
     if now.saturating_sub(last) >= need
         && IDX_LAST_SAVE.compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst).is_ok()
     {
+        // ⚠️ 90MB 主索引整份重建 + 重写不是「顺手保存」：合并时要在堆上重建
+        //    88 万条（mmap 的字节全拷成新索引）+ 每段再 collect 一份临时 Vec，
+        //    峰值稳稳 150MB 以上、盘上连写 90MB（任务管理器里就是「PiPie 150MB、
+        //    磁盘 2.6MB/s」）。日常只是微信/浏览器/游戏日志这类小变动，不值得。
+        //    变更已经按 5s 记进 dirty_dirs.txt（上限 4000），重启回放会重扫这些目录。
+        if idx_small_change_only(now) {
+            return;
+        }
         std::thread::spawn(|| {
             std::thread::sleep(std::time::Duration::from_secs(8));
             let _ = idx_store_save(true);
+            // 合并+写盘期间堆里会临时多出上百 MB，写完立刻还回去
+            trim_if_idle();
         });
     }
+}
+
+/// 主索引文件上次整份落盘的时间（0 = 还没写过）
+fn idx_last_full_at() -> u64 {
+    std::fs::metadata(idx_path())
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// 只有「小改动且距上次整份落盘不到 6 小时」才跳过整份重写。
+/// 大批新增（overlay ≥ 3000 条）或已经放了一整天，照旧落盘。
+fn idx_small_change_only(now: u64) -> bool {
+    // ⚠️ 锁序：`idx_built_at()` 是 BASE→IDX，先让它自己拿完放掉，再单独锁 IDX，
+    //    不能反过来（`idx_store_take_merged` 是 BASE→IDX，反序会死锁）。
+    let _ = idx_built_at();
+    let overlay_n = SR_IDX
+        .lock()
+        .map(|g| g.as_ref().map(|i| i.name_off.len()).unwrap_or(0))
+        .unwrap_or(0);
+    if overlay_n >= 3000 {
+        return false;
+    }
+    let last_full = idx_last_full_at();
+    if last_full == 0 {
+        return false;
+    }
+    now.saturating_sub(last_full) < 6 * 3600
 }
 
 /// 索引是哪天建的（0 = 还没装）
@@ -36458,7 +36712,10 @@ unsafe fn sr_rows_fill(st: &mut State) {
     if st.sr_hits.is_empty() {
         return;
     }
-    let mut hits = st.sr_hits.clone();
+    // ⚠️ 不能 clone：一次命中最多 5 万条，clone 一份就是十几 MB 的 String 堆分配，
+    //    下面生成 rows 又是第二份 → 搜索瞬间峰值翻倍（2026-12-08 用户看到 150MB）。
+    //    这里 take 出来直接消费，`sr_hits` 用完是空 Vec（判空改用 `sr_total`）。
+    let mut hits = std::mem::take(&mut st.sr_hits);
     let desc = st.sr_sort_dir;
     match st.sr_sort {
         1 => {
@@ -36471,10 +36728,18 @@ unsafe fn sr_rows_fill(st: &mut State) {
             });
         }
         2 => {
-            hits.sort_by(|a, b| {
-                let k = a.name.to_lowercase().cmp(&b.name.to_lowercase());
-                if desc { k.reverse() } else { k }.then(b.score.cmp(&a.score))
-            });
+            // 以前每个比较都 to_lowercase() 一次：5 万条 ≈ 80 万次临时分配。
+            // cached key 只算一遍（n 次），排完即释放。
+            use std::cmp::Reverse;
+            if desc {
+                hits.sort_by_cached_key(|h| {
+                    (Reverse(h.name.to_lowercase()), Reverse(h.score), Reverse(h.mtime))
+                });
+            } else {
+                hits.sort_by_cached_key(|h| {
+                    (h.name.to_lowercase(), Reverse(h.score), Reverse(h.mtime))
+                });
+            }
         }
         3 => {
             hits.sort_by(|a, b| {
@@ -36483,10 +36748,16 @@ unsafe fn sr_rows_fill(st: &mut State) {
             });
         }
         4 => {
-            hits.sort_by(|a, b| {
-                let k = a.path.to_lowercase().cmp(&b.path.to_lowercase());
-                if desc { k.reverse() } else { k }.then(b.score.cmp(&a.score))
-            });
+            use std::cmp::Reverse;
+            if desc {
+                hits.sort_by_cached_key(|h| {
+                    (Reverse(h.path.to_lowercase()), Reverse(h.score), Reverse(h.mtime))
+                });
+            } else {
+                hits.sort_by_cached_key(|h| {
+                    (h.path.to_lowercase(), Reverse(h.score), Reverse(h.mtime))
+                });
+            }
         }
         _ => {
             hits.sort_by(|a, b| {
@@ -36498,7 +36769,7 @@ unsafe fn sr_rows_fill(st: &mut State) {
             });
         }
     }
-    for h in hits {
+    for h in hits.drain(..) {
         // 兼容 / 和 \ 两种分隔符：索引里是反斜杠，但外部注入/异常路径可能用正斜杠
         let dir = match h.path.rfind(|c| c == '\\' || c == '/') {
             Some(p) => h.path[..p].to_string(),
@@ -36506,7 +36777,7 @@ unsafe fn sr_rows_fill(st: &mut State) {
         };
         st.sr_rows.push(SrRow {
             kind: if h.is_dir { 3 } else { 0 },
-            snippet: h.snippet.clone(),
+            snippet: h.snippet,
             name: h.name,
             sub: dir,
             path: h.path,
@@ -36515,18 +36786,34 @@ unsafe fn sr_rows_fill(st: &mut State) {
             count: 0,
         });
     }
+    // 放回空壳但**不留 5 万条容量**：容量本身也要几 MB
+    hits.clear();
+    hits.shrink_to(256);
+    st.sr_hits = hits;
 }
 
 unsafe fn sr_apply(st: &mut State) {
     let q = st.sr_q.trim().to_string();
     // 同签名重搜（正文补搜 240ms / 索引同步）不该把列表打回顶部：保留选中行与滚动量。
     // 只有查询或筛选条件真变了才归零。
-    let key = format!("{}|{:?}|{}/{}/{}", q, st.sr_types, st.sr_ftime, st.sr_fsize, st.sr_fscope);
+    let key = format!(
+        "{}|{:?}|{}/{}/{}|{}",
+        q,
+        st.sr_types,
+        st.sr_ftime,
+        st.sr_fsize,
+        st.sr_fscope,
+        st.sr_roots.join(";")
+    );
     let keep = key == st.sr_applied_key;
     let (old_sel, old_scroll) = (st.sr_sel, st.sr_scroll);
     st.sr_applied_key = key;
-    st.sr_hits = Vec::new();
+    // 复用小容量而不是每次 `Vec::new()`：一次搜索最多 5 万条，反复「新分配—释放」
+    // 会把 Windows 堆打碎，私有提交量只涨不还（任务管理器里看着像泄漏）。
+    st.sr_hits.clear();
+    st.sr_hits.shrink_to(256);
     st.sr_rows.clear();
+    st.sr_rows.shrink_to(256);
     if !keep {
         st.sr_sel = 0;
         st.sr_scroll = 0;
@@ -36546,6 +36833,12 @@ unsafe fn sr_apply(st: &mut State) {
     let t0 = std::time::Instant::now();
     let lim = if sr_filter_n(st) > 0 || !st.sr_types.is_empty() { SR_LIMIT * 4 } else { SR_LIMIT };
     let mut hits = idx_search_store(&q, lim, unix_now() as u32);
+    // 自定义检索范围：先按范围收窄名字命中，正文补搜的触发条件才准
+    // （范围为空 = 全盘，`sr_in_roots` 一律返回真）
+    let roots: Vec<String> = st.sr_roots.iter().map(|r| sr_root_key(r)).collect();
+    if !roots.is_empty() {
+        hits.retain(|h| sr_in_roots(&h.path, &roots));
+    }
     // 正文命中（名字没搜到、但内容里有的文档）
     if st.sr_body_ok && q.chars().count() >= 2 && hits.len() < 30 {
         if !BODY_READY.load(Ordering::Relaxed) {
@@ -36565,6 +36858,10 @@ unsafe fn sr_apply(st: &mut State) {
                 let excl: std::collections::HashSet<String> =
                     hits.iter().map(|h| h.path.to_lowercase()).collect();
                 let mut bh = body_search(&toks, &excl, 60);
+                // 正文命中同样只留范围内的（body_search 里没有范围概念）
+                if !roots.is_empty() {
+                    bh.retain(|h| sr_in_roots(&h.path, &roots));
+                }
                 if !bh.is_empty() {
                     hits.append(&mut bh);
                     hits.sort_by(|a, b| b.score.cmp(&a.score).then(b.mtime.cmp(&a.mtime)));
@@ -37398,8 +37695,16 @@ unsafe fn close_search(st: &mut State) {
     SR_CLOSED_AT.store(unix_now() as u64, Ordering::SeqCst);
     preview_close(st);
     st.sr_shown = false;
+    // 关卡就把结果集放掉：5 万条 FileHit + SrRow 合起来二三十 MB，以前要等
+    // 「空闲 30s 卸载索引」那一趟才跟着走 —— 这期间任务管理器一直挂着 150MB
+    // （2026-12-08 用户报）。顺带把 mmap 索引的页也还回系统，重开时缺页再拿。
+    st.sr_hits = Vec::new();
+    st.sr_rows = Vec::new();
+    st.sr_multi = Vec::new();
+    st.sr_types = Vec::new();
     st.card_bg.clear();
     card_bg_hi_free(st);
+    trim_if_idle();
     let h = SEARCH_HWND.load(Ordering::SeqCst);
     if h != 0 {
         let hwnd = HWND(h as *mut c_void);
@@ -38473,8 +38778,9 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                             }
                         }
                     }
-                    // 索引变好了（后台装完）→ 若已输入关键词，顺手重搜一次
-                    if st.sr_shown && SR_READY.load(Ordering::Relaxed) && st.sr_hits.is_empty() {
+                    // 索引变好了（后台装完）→ 若还没出结果，顺手重搜一次
+                    // （`sr_hits` 现在只在检索时短暂存在，判空看 `sr_total`）
+                    if st.sr_shown && SR_READY.load(Ordering::Relaxed) && st.sr_total == 0 {
                         sr_apply(st);
                         search_present(st);
                     }
@@ -42721,5 +43027,25 @@ fn main() {
             let _ = DispatchMessageW(&msg);
         }
         std::mem::forget(st);
+    }
+}
+
+#[cfg(test)]
+mod sr_roots_tests {
+    use super::*;
+
+    #[test]
+    fn roots_match_by_directory_boundary() {
+        let roots = vec![sr_root_key("D:\\Work\\"), sr_root_key("E:\\")];
+        assert!(sr_in_roots("D:\\work\\a\\b.txt", &roots));
+        assert!(sr_in_roots("d:\\WORK\\x", &roots));
+        assert!(!sr_in_roots("D:\\workshop\\a.txt", &roots)); // 同前缀不同目录，不能算
+        assert!(sr_in_roots("E:\\xwechat_files\\f.docx", &roots));
+        assert!(!sr_in_roots("F:\\other\\a.txt", &roots));
+        assert!(sr_in_roots("anything", &[])); // 没设置 = 全盘
+        assert!(sr_in_roots("D:\\work\\sub\\", &roots)); // 目录结果带尾斜杠
+        let drive = vec![sr_root_key("d:")];
+        assert!(sr_in_roots("D:\\a.txt", &drive));
+        assert!(!sr_in_roots("Dx:\\a.txt", &drive));
     }
 }
