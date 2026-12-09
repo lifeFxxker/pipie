@@ -3,7 +3,7 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 每个版本的完整发布说明见 [Releases](https://github.com/lifeFxxker/pipie/releases)；1.0 系列的细碎迭代按系列归并。
 
-## [1.3.11] - 2026-12-09
+## [1.4.0] - 2026-12-09
 
 ### 修复
 
