@@ -34821,79 +34821,143 @@ unsafe fn idx_watch_roots() -> Vec<String> {
     out
 }
 
-unsafe fn idx_watch_loop(root: String) {
+/// 一个目录监听槽：句柄 + 自己的 `OVERLAPPED` + 自己的缓冲区。
+///
+/// ⚠️ 为什么不再「一根目录一根线程」：同步模式的 `ReadDirectoryChangesW` 会阻塞，
+/// 只能一线程一目录；而 `idx_watch_roots()` 在数据盘上会把每个一级子目录都算一个根，
+/// 本机实测 ~100 个根 → 100 根线程。`std::thread` 默认 1 MB 栈，光是栈的提交量就把
+/// 私有提交顶到 66 MB、任务管理器「内存」列看着就是二三十 M（100 根线程同一秒创建，
+/// 时间戳完全一致，很好认）。现在所有目录绑到同一个完成端口，一个线程收全部事件。
+struct DWatchSlot {
+    h: HANDLE,
+    root: String,
+    ov: windows::Win32::System::IO::OVERLAPPED,
+    // 固定长度数组（不是 Box<[u8]>）：`(*slot).buf.len()` 走数组的固有 len，
+    // 不需要对裸指针解引用后的 Box 做隐式 autoref。
+    buf: [u8; 16 * 1024],
+}
+
+/// 发起（或重新发起）某个槽的异步监听
+unsafe fn dw_arm(slot: *mut DWatchSlot) {
     use windows::Win32::Storage::FileSystem::{
-        ReadDirectoryChangesW, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
-        FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE,
+        ReadDirectoryChangesW, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+        FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+    };
+    let mask = FILE_NOTIFY_CHANGE_FILE_NAME
+        | FILE_NOTIFY_CHANGE_DIR_NAME
+        | FILE_NOTIFY_CHANGE_SIZE
+        | FILE_NOTIFY_CHANGE_LAST_WRITE;
+    // 先把三个指针取出来，避免同时对同一结构里的两个字段取可变借用
+    let bufp = (*slot).buf.as_mut_ptr() as *mut core::ffi::c_void;
+    let buflen = (*slot).buf.len() as u32;
+    let ovp: *mut windows::Win32::System::IO::OVERLAPPED = &mut (*slot).ov;
+    let hp = (*slot).h;
+    // 异步调用正常路径就是「挂起」（ERROR_IO_PENDING = 997），那不算错；其它错误要能看见，
+    // 否则「监听起来了但一个事件都收不到」又要靠猜。
+    if let Err(e) = ReadDirectoryChangesW(hp, bufp, buflen, true, mask, None, Some(ovp), None) {
+        if e.code().0 as u32 != 997 && std::env::var_os("PIPIE_IDXLOG").is_some() {
+            eprintln!("[idx] arm fail root={} err={:?}", (*slot).root, e.code().0);
+        }
+    }
+}
+
+/// 解析一次 `ReadDirectoryChangesW` 的结果，把变化的父目录塞进脏队列
+unsafe fn dw_parse(root: &str, buf: &[u8], ret: usize) {
+    let mut off = 0usize;
+    while off + 12 <= ret {
+        let next = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
+        let action = u32::from_le_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]);
+        let nlen = u32::from_le_bytes([buf[off + 8], buf[off + 9], buf[off + 10], buf[off + 11]]) as usize;
+        if off + 12 + nlen <= buf.len() && nlen % 2 == 0 {
+            let mut name = String::new();
+            for c in buf[off + 12..off + 12 + nlen].chunks_exact(2) {
+                name.push(u16::from_le_bytes([c[0], c[1]]) as u8 as char);
+            }
+            let _ = action;
+            let full = if root.ends_with('\\') {
+                format!("{root}{name}")
+            } else {
+                format!("{root}\\{name}")
+            };
+            if let Some((parent, _)) = full.rsplit_once('\\') {
+                idx_add_changed(parent);
+            }
+        }
+        if next == 0 {
+            break;
+        }
+        off += next;
+    }
+}
+
+/// 全部目录共用一个完成端口，一个线程收事件（取代以前每根一根线程）
+unsafe fn idx_watch_thread(roots: Vec<String>) {
+    use windows::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use windows::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_SHARE_DELETE,
         FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
     const FILE_LIST_DIR: u32 = 0x0001;
-    let w = wide(&root);
-    let h = match CreateFileW(
-        PCWSTR(w.as_ptr()),
-        FILE_LIST_DIR,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        None,
-        OPEN_EXISTING,
-        FILE_FLAG_BACKUP_SEMANTICS,
-        None,
-    ) {
-        Ok(h) => h,
+    let iocp = match CreateIoCompletionPort(INVALID_HANDLE_VALUE, HANDLE::default(), 0, 1) {
+        Ok(p) => p,
         Err(_) => return,
     };
-    IDX_WATCHERS.fetch_add(1, Ordering::SeqCst);
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let mut ret = 0u32;
-        let mask = FILE_NOTIFY_CHANGE_FILE_NAME
-            | FILE_NOTIFY_CHANGE_DIR_NAME
-            | FILE_NOTIFY_CHANGE_SIZE
-            | FILE_NOTIFY_CHANGE_LAST_WRITE;
-        let r = ReadDirectoryChangesW(
+    let mut slots: Vec<*mut DWatchSlot> = Vec::with_capacity(roots.len());
+    for root in roots {
+        let w = wide(&root);
+        let h = match CreateFileW(
+            PCWSTR(w.as_ptr()),
+            FILE_LIST_DIR,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            // ⚠️ 必须带 FILE_FLAG_OVERLAPPED：完成端口是异步 I/O，句柄不是 OVERLAPPED
+            // 模式打开的话 `ReadDirectoryChangesW` 会直接报 ERROR_INVALID_PARAMETER(87)，
+            // 表现是「监听看着起来了，但一个事件都收不到」。
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+            None,
+        ) {
+            Ok(h) => h,
+            Err(_) => continue,
+        };
+        let slot = Box::into_raw(Box::new(DWatchSlot {
             h,
-            buf.as_mut_ptr() as *mut core::ffi::c_void,
-            buf.len() as u32,
-            true,
-            mask,
-            Some(&mut ret),
-            None,
-            None,
-        );
-        if r.is_err() || ret == 0 {
-            // 缓冲区溢出 / 句柄失效：本次变化不可靠 → 交给上层限频整盘重建。
-            // 不再把整个根目录塞进脏队列（那等于每次溢出都全盘重扫一遍子树）。
-            IDX_OVERFLOW.store(true, Ordering::SeqCst);
-            idx_notify_dirty();
-            std::thread::sleep(std::time::Duration::from_secs(5));
+            root,
+            ov: std::mem::zeroed(),
+            // 16 KB 足够装下几十条变更记录（一条最多 12+260 字节），比以前每槽 64 KB 省 3/4
+            buf: [0u8; 16 * 1024],
+        }));
+        if CreateIoCompletionPort(h, iocp, slot as usize, 0).is_err() {
             continue;
         }
-        let mut off = 0usize;
-        while off + 12 <= ret as usize {
-            let next = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
-            let action = u32::from_le_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]);
-            let nlen = u32::from_le_bytes([buf[off + 8], buf[off + 9], buf[off + 10], buf[off + 11]]) as usize;
-            if off + 12 + nlen <= buf.len() && nlen % 2 == 0 {
-                let mut name = String::new();
-                for c in buf[off + 12..off + 12 + nlen].chunks_exact(2) {
-                    name.push(u16::from_le_bytes([c[0], c[1]]) as u8 as char);
-                }
-                let _ = action;
-                let full = if root.ends_with('\\') {
-                    format!("{root}{name}")
-                } else {
-                    format!("{root}\\{name}")
-                };
-                if let Some((parent, _)) = full.rsplit_once('\\') {
-                    idx_add_changed(parent);
-                }
-            }
-            if next == 0 {
-                break;
-            }
-            off += next;
+        IDX_WATCHERS.fetch_add(1, Ordering::SeqCst);
+        dw_arm(slot);
+        slots.push(slot);
+    }
+    loop {
+        let mut bytes = 0u32;
+        let mut key = 0usize;
+        let mut pov: *mut OVERLAPPED = std::ptr::null_mut();
+        // ⚠️ 不能用 `.is_err()` 就 continue：`GetQueuedCompletionStatus` 在「操作失败」
+        // （比如缓冲溢出 ERROR_MORE_DATA）时返回 FALSE，但**包已经出队**了，`pov`/`key`
+        // 都是有效的。这里若直接跳过，那个目录的槽就再也不会重新发起监听 —— 表现为
+        // 「某个盘从此不再更新索引」。所以判据是「有没有拿到包」，不是「成不成功」。
+        let _ok = GetQueuedCompletionStatus(iocp, &mut bytes, &mut key, &mut pov, u32::MAX).is_ok();
+        if key == 0 || pov.is_null() {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            continue;
+        }
+        let slot = key as *mut DWatchSlot;
+        if bytes == 0 {
+            // 溢出 / 句柄失效：本次变化不可靠 → 交给上层限频整盘重建。
+            // 不在这里 sleep（睡一下等于所有目录一起瞎 5 秒），直接重新发起监听。
+            IDX_OVERFLOW.store(true, Ordering::SeqCst);
+        } else {
+            dw_parse(&(*slot).root, &(*slot).buf, bytes as usize);
         }
         idx_notify_dirty();
+        dw_arm(slot);
     }
 }
 
@@ -34904,16 +34968,13 @@ fn idx_watch_start() {
     }
     let roots = unsafe { idx_watch_roots() };
     if std::env::var_os("PIPIE_IDXLOG").is_some() {
-        eprintln!("[idx] watch roots={}", roots.len());
+        eprintln!("[idx] watch roots={} threads=1", roots.len());
     }
-    let n = roots.len();
-    for r in roots {
-        std::thread::spawn(move || unsafe { idx_watch_loop(r) });
-    }
+    // 所有根共用 1 个线程：线程数从「根的个数」降为常数，栈开销随之消失
+    std::thread::spawn(move || unsafe { idx_watch_thread(roots) });
     // 刚启动先给整盘重建一个冷却窗口：后台一有密集写入就马上全盘重扫太贵，
     // 错过的变化由「冷却结束后自动补一次整盘」兜底。
     IDX_FULL_AT.store(unix_now() as u64, Ordering::SeqCst);
-    let _ = n;
 }
 
 fn idx_arena_copy(dst: &mut Vec<u8>, src: &[u8], off: usize, len: usize) -> u32 {
@@ -35164,6 +35225,9 @@ static BODY_BUILDING: AtomicBool = AtomicBool::new(false);
 static BODY_PROGRESS: AtomicU64 = AtomicU64::new(0);
 static BODY_TOTAL: AtomicU64 = AtomicU64::new(0);
 static BODY_LAST_SAVE: AtomicU64 = AtomicU64::new(0);
+/// 正文索引「正在装载」的占位：`body_load()` 读 30 MB 落盘索引也要时间，
+/// 并发两次会白铺两份到堆上
+static BODY_LOADING: AtomicBool = AtomicBool::new(false);
 
 fn body_path() -> String {
     format!("{}\\idx\\body.idx", config_dir())
@@ -35285,8 +35349,183 @@ fn body_save(docs: &[BodyDoc], name_built_at: u64) {
     }
 }
 
+/// 正文索引的 mmap 只读后端：`body.idx` 30 MB 不再「整份读进堆再拆成 5000 个 String」，
+/// 而是按节表记住每段 text 的文件偏移，搜索时直接在映射视图上扫字节。
+///
+/// 为什么值得单独做：`body_load()` 以前会把 30 MB 全部 copy 成堆上的 `BodyDoc`，
+/// 专用工作集直接从 1 MB 抬到 30 MB（用户 2026-12-13 截到的「30.3 MB」就是这个数）；
+/// 卸载释放、下次搜索再装载 —— 一放一装 30 MB 上下横跳。改成 mmap 后这部分内存
+/// 是 file-backed 的只读映射，私有工作集几乎不涨，卸载时直接 Unmap 就还回去。
+struct BodyLoc {
+    path: String,
+    mtime: u32,
+    off: u32,
+    len: u32,
+}
+
+pub struct BodyMap {
+    file: windows::Win32::Foundation::HANDLE,
+    map: windows::Win32::Foundation::HANDLE,
+    view: windows::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS,
+    len: usize,
+    built: u32,
+    docs: Vec<BodyLoc>,
+}
+
+unsafe impl Send for BodyMap {}
+unsafe impl Sync for BodyMap {}
+
+impl Drop for BodyMap {
+    fn drop(&mut self) {
+        unsafe {
+            use windows::Win32::Foundation::CloseHandle;
+            use windows::Win32::System::Memory::UnmapViewOfFile;
+            let _ = UnmapViewOfFile(self.view);
+            let _ = CloseHandle(self.map);
+            let _ = CloseHandle(self.file);
+        }
+    }
+}
+
+impl BodyMap {
+    fn open() -> Option<BodyMap> {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::Storage::FileSystem::{
+            CreateFileW, GetFileSizeEx, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        };
+        use windows::Win32::System::Memory::{
+            CreateFileMappingW, MapViewOfFile, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READONLY,
+        };
+        let w = wide(&body_path());
+        let file = unsafe {
+            CreateFileW(
+                PCWSTR(w.as_ptr()),
+                FILE_GENERIC_READ.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+            .ok()?
+        };
+        let mut sz = 0i64;
+        if unsafe { GetFileSizeEx(file, &mut sz) }.is_err() || sz < 17 {
+            unsafe { let _ = CloseHandle(file); }
+            return None;
+        }
+        let map = match unsafe { CreateFileMappingW(file, None, PAGE_READONLY, 0, 0, PCWSTR::null()) } {
+            Ok(m) => m,
+            Err(_) => {
+                unsafe { let _ = CloseHandle(file); }
+                return None;
+            }
+        };
+        let view = unsafe { MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0) };
+        if view.Value.is_null() {
+            unsafe { let _ = CloseHandle(map); let _ = CloseHandle(file); }
+            return None;
+        }
+        let ptr = view.Value as *const u8;
+        let len = sz as usize;
+        let hdr = unsafe { std::slice::from_raw_parts(ptr, 17.min(len)) };
+        if &hdr[0..9] != b"PIGOBODY1" {
+            unsafe {
+                let _ = windows::Win32::System::Memory::UnmapViewOfFile(view);
+                let _ = CloseHandle(map);
+                let _ = CloseHandle(file);
+            }
+            return None;
+        }
+        let built = u32::from_le_bytes([hdr[9], hdr[10], hdr[11], hdr[12]]);
+        let cnt = u32::from_le_bytes([hdr[13], hdr[14], hdr[15], hdr[16]]) as usize;
+        let mut docs: Vec<BodyLoc> = Vec::with_capacity(cnt.min(200_000));
+        let mut p = 17usize;
+        // 只走一遍节表、不 copy 正文：path 是小的，text 只记偏移
+        for _ in 0..cnt {
+            if p + 2 > len {
+                break;
+            }
+            let pl = u16::from_le_bytes([hdr_get(ptr, len, p), hdr_get(ptr, len, p + 1)]) as usize;
+            p += 2;
+            if p + pl + 8 > len {
+                break;
+            }
+            let path = unsafe {
+                String::from_utf8_lossy(std::slice::from_raw_parts(ptr.add(p), pl)).to_string()
+            };
+            p += pl;
+            let mtime = u32::from_le_bytes([
+                hdr_get(ptr, len, p),
+                hdr_get(ptr, len, p + 1),
+                hdr_get(ptr, len, p + 2),
+                hdr_get(ptr, len, p + 3),
+            ]);
+            p += 4;
+            let tl = u32::from_le_bytes([
+                hdr_get(ptr, len, p),
+                hdr_get(ptr, len, p + 1),
+                hdr_get(ptr, len, p + 2),
+                hdr_get(ptr, len, p + 3),
+            ]) as usize;
+            p += 4;
+            if p + tl > len {
+                break;
+            }
+            docs.push(BodyLoc {
+                path,
+                mtime,
+                off: p as u32,
+                len: tl as u32,
+            });
+            p += tl;
+        }
+        Some(BodyMap {
+            file,
+            map,
+            view,
+            len,
+            built,
+            docs,
+        })
+    }
+
+    fn text<'a>(&'a self, d: &BodyLoc) -> &'a [u8] {
+        let base = self.view.Value as *const u8;
+        let end = (d.off as usize).saturating_add(d.len as usize).min(self.len);
+        let start = (d.off as usize).min(end);
+        unsafe { std::slice::from_raw_parts(base.add(start), end - start) }
+    }
+}
+
+/// 越界安全的单字节读取（节表遍历里 `p` 已经做过边界检查，这里只是给闭包用）
+fn hdr_get(ptr: *const u8, len: usize, i: usize) -> u8 {
+    if i >= len {
+        return 0;
+    }
+    unsafe { *ptr.add(i) }
+}
+
+static BODY_MAP: std::sync::Mutex<Option<Box<BodyMap>>> = std::sync::Mutex::new(None);
+/// 正文索引是否可搜（mmap 后端装载成功 或 堆里建好了）
+static BODY_MAP_READY: AtomicBool = AtomicBool::new(false);
+
 /// 读正文索引；返回它当初对应的"文件名索引 built_at"
 fn body_load() -> Option<u32> {
+    // 首选 mmap 只读后端：30 MB 不进私有工作集（见 `BodyMap` 的注释）
+    if let Some(bm) = BodyMap::open() {
+        let built = bm.built;
+        let n = bm.docs.len();
+        *BODY_MAP.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(bm));
+        BODY_MAP_READY.store(true, Ordering::SeqCst);
+        // 堆后端这时是空的，不能拿它做 patch（那会把索引写残），保持 false
+        BODY_READY.store(false, Ordering::SeqCst);
+        if std::env::var_os("PIPIE_IDXLOG").is_some() {
+            eprintln!("[body] mmap loaded docs={}", n);
+        }
+        return Some(built);
+    }
     let b = std::fs::read(body_path()).ok()?;
     if b.len() < 16 || &b[0..9] != b"PIGOBODY1" {
         return None;
@@ -35365,6 +35604,9 @@ fn body_build_all(limit: Option<usize>) {
     let ndocs = docs.len();
     *BODY_DOCS.lock().unwrap_or_else(|e| e.into_inner()) = docs;
     BODY_READY.store(true, Ordering::SeqCst);
+    // 堆后端是权威：把可能并存 mmap 后端放掉，避免两条后端给出不同结果
+    *BODY_MAP.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    BODY_MAP_READY.store(false, Ordering::SeqCst);
     BODY_BUILDING.store(false, Ordering::SeqCst);
     if log {
         eprintln!("[body] build done docs={} attempts={}", ndocs, attempts);
@@ -35408,6 +35650,58 @@ fn body_patch(prefixes: &[String]) {
 
 fn body_search(tokens: &[String], exclude: &std::collections::HashSet<String>, limit: usize) -> Vec<FileHit> {
     let mut out = Vec::new();
+    // ① mmap 后端：直接在映射视图上扫字节，30 MB 不进私有工作集
+    if BODY_MAP_READY.load(Ordering::Relaxed) {
+        let g = BODY_MAP.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(bm) = g.as_ref() {
+            for d in bm.docs.iter() {
+                if exclude.contains(&d.path) {
+                    continue;
+                }
+                let text = bm.text(d);
+                let mut hit = true;
+                let mut first_at = usize::MAX;
+                let mut cnt = 0;
+                for t in tokens {
+                    match mem_find(text, t.as_bytes()) {
+                        Some(p) => {
+                            cnt += 1;
+                            if p < first_at {
+                                first_at = p;
+                            }
+                        }
+                        None => {
+                            hit = false;
+                            break;
+                        }
+                    }
+                }
+                if !hit {
+                    continue;
+                }
+                let (a, b) = snippet_span_bytes(text, first_at);
+                let mut path = d.path.clone();
+                // 正文索引存的是小写全路径；盘符按习惯大写显示（"e:\…" → "E:\…"）
+                if path.len() > 1 && path.as_bytes()[1] == b':' {
+                    path[..1].make_ascii_uppercase();
+                }
+                let name = path.rsplit('\\').next().unwrap_or(&path).to_string();
+                out.push(FileHit {
+                    score: 12 + (cnt.min(5) as i32) * 2,
+                    path,
+                    name,
+                    mtime: d.mtime,
+                    size_kb: 0,
+                    is_dir: false,
+                    snippet: Some(format!("…{}…", String::from_utf8_lossy(&text[a..b]))),
+                });
+                if out.len() >= limit {
+                    break;
+                }
+            }
+            return body_fill_sizes(out);
+        }
+    }
     {
         let g = BODY_DOCS.lock().unwrap_or_else(|e| e.into_inner());
         for d in g.iter() {
@@ -35455,6 +35749,11 @@ fn body_search(tokens: &[String], exclude: &std::collections::HashSet<String>, l
             }
         }
     }
+    body_fill_sizes(out)
+}
+
+/// 命中后补一次大小（≤60 条，代价可忽略；口径和名字索引一致，ceil 到 KB）
+fn body_fill_sizes(mut out: Vec<FileHit>) -> Vec<FileHit> {
     // 正文索引（body.idx）只存 path/mtime/text，**没有大小**：这里对最终 ≤limit 条
     // 补一次 metadata —— 命中数很少（≤60），代价可忽略；口径和名字索引一致（ceil 到 KB）。
     // 不补的话：列表大小列永远 0KB，按大小排序/大小筛选也会跟着错。
@@ -35464,6 +35763,45 @@ fn body_search(tokens: &[String], exclude: &std::collections::HashSet<String>, l
         }
     }
     out
+}
+
+/// 字节子串查找（大小写已由提取阶段统一小写，这里只做原始字节比较）
+fn mem_find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if needle.len() > hay.len() {
+        return None;
+    }
+    let first = needle[0];
+    let last = hay.len() - needle.len();
+    let mut i = 0usize;
+    while i <= last {
+        match hay[i..=last].iter().position(|&b| b == first) {
+            Some(rel) => {
+                let at = i + rel;
+                if &hay[at..at + needle.len()] == needle {
+                    return Some(at);
+                }
+                i = at + 1;
+            }
+            None => return None,
+        }
+    }
+    None
+}
+
+/// 字节版 snippet：切点必须落在 UTF-8 字符边界上，否则 `from_utf8_lossy` 会出替换符
+fn snippet_span_bytes(text: &[u8], at: usize) -> (usize, usize) {
+    let mut a = at.saturating_sub(18);
+    while a > 0 && (text[a] & 0xC0) == 0x80 {
+        a -= 1;
+    }
+    let mut b = (at + 60).min(text.len());
+    while b < text.len() && (text[b] & 0xC0) == 0x80 {
+        b += 1;
+    }
+    (a, b)
 }
 
 fn snippet_span(text: &str, at: usize) -> (usize, usize) {
@@ -36598,6 +36936,9 @@ fn search_index_unload() {
             store_clear();
             BODY_DOCS.lock().unwrap_or_else(|e| e.into_inner()).clear();
             BODY_READY.store(false, Ordering::SeqCst);
+            // mmap 后端直接 Unmap：30 MB 的映射和私有工作集一起还回去
+            *BODY_MAP.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            BODY_MAP_READY.store(false, Ordering::SeqCst);
             SR_LOADED.store(false, Ordering::SeqCst);
             SR_READY.store(false, Ordering::SeqCst);
             if std::env::var_os("PIPIE_IDXLOG").is_some() {
@@ -36841,14 +37182,26 @@ unsafe fn sr_apply(st: &mut State) {
     }
     // 正文命中（名字没搜到、但内容里有的文档）
     if st.sr_body_ok && q.chars().count() >= 2 && hits.len() < 30 {
-        if !BODY_READY.load(Ordering::Relaxed) {
+        if !BODY_READY.load(Ordering::Relaxed) && !BODY_MAP_READY.load(Ordering::Relaxed) {
             // 正文索引懒建：只有真的遇到「名字命中不够」才建一次，后台低优先级 +
             // 限额 5000 篇并落盘。文件名检索走 idx_search_store 那条路，完全不等它；
             // 建好之前正文结果暂时缺席，但名字结果照常出。
-            if !BODY_BUILDING.load(Ordering::Relaxed) {
+            //
+            // ⚠️ 先尝试**装载**已落盘的 body.idx：检索卡闲置卸载（`search_index_unload`）
+            // 之后 BODY_READY 是 false，以前这里直接 `body_build_all(5000)` —— 等于卸载
+            // 后再搜一次就把 5000 篇 docx/pdf 重抽一遍、再整份重写 30 MB body.idx。
+            // 用户 2026-12-13 看到的「0.5 MB/秒磁盘」和那一趟 30 MB 重写就是它。
+            // 装载只是把 30 MB 读进来按长度切字符串，比重抽便宜一个量级。
+            if !BODY_BUILDING.load(Ordering::Relaxed)
+                && !BODY_LOADING.swap(true, Ordering::SeqCst)
+            {
                 std::thread::spawn(|| {
                     unsafe { thread_below_normal(); }
-                    body_build_all(Some(5000));
+                    let loaded = body_load().is_some();
+                    BODY_LOADING.store(false, Ordering::SeqCst);
+                    if !loaded {
+                        body_build_all(Some(5000));
+                    }
                     unsafe { post(WM_APP_IDXSYNCED, 0, 0); }
                 });
             }
@@ -37554,23 +37907,35 @@ fn sr_fg_maybe_lost(st: &State, hwnd: HWND) -> bool {
         return true;
     }
     let age = unsafe { now_s() } - st.sr_fg0;
+    // ④ 刚弹出的最小驻留：0.9 秒内，只要用户没按过左键，一律不算失焦。
+    //    现场日志里这类「第一次点检索没弹」全是同一形态：`search open` 之后
+    //    0.25~0.80 秒就 `search close`，而抢走前台的是 QQ 小窗 `TXMiniSkin`、
+    //    Chrome 的 `Chrome_WidgetWin_1` 这类**第 3 个窗口**（既不是卡、也不是
+    //    打开前的 `sr_prev_fg`），于是 `sr_fg_refocus` 的「抢回者必须是 prev_fg」
+    //    那条判据直接放弃 → 卡在用户看清之前就被收掉。
+    //    0.9 秒足够盖住这波抖动，又短到不会让「点别处」等太久（真点别处会走上面
+    //    ①，序号一变立刻返回 true，一秒都不等）。
+    const CARD_MIN_VISIBLE: f64 = 0.9;
+    if age < CARD_MIN_VISIBLE {
+        return false;
+    }
     let grace = if st.sr_had_fg { CARD_FG_GRACE } else { 1.2 };
     age > grace
 }
 
 /// 失焦了要不要「抢回来」而不是直接收卡。返回 true = 已经抢回，别关。
 ///
-/// 模拟器/游戏（用户这台机器上是 LDPlayer）在我们抢走前台约 1 秒后，会把自己
-/// 重新激活一次把焦点抢回去 —— 实测只抢一次，抢回来之后就不再抢。
-/// 判据必须收紧，否则会跟用户抢焦点：
 /// ① 只在**刚打开 2s 内**（再晚的失焦基本都是用户点了别处）；
-/// ② 抢回去的必须是 `sr_prev_fg`（打开前那个窗口），换成别的窗口 = 用户主动切走；
-/// ③ 最多抢 2 次；
-/// ④ **用户这期间按过左键就绝不抢**（`LB_DOWN_SEQ` 变了）。
+/// ② 最多抢 3 次；
+/// ③ **用户这期间按过左键就绝不抢**（`LB_DOWN_SEQ` 变了）。
 ///
-/// ⚠️⚠️ ④ 曾经恒为假（自增写在 `MENU_OPEN` 分支里，卡片开着时根本走不到），
-/// 于是「用户点回原窗口」被当成环境抢焦点，连抢 2 次才收卡 → 用户报
-/// 「失焦后无法关闭」（2026-12-06）。自增已提到钩子最开头。
+/// ⚠️⚠️ 旧版还有一条「抢回去的必须是 `sr_prev_fg`（打开前那个窗口）」，它把
+/// 「第 3 个窗口插进来」的情况判成用户主动切走 —— 2026-12-13 用户再报「第一次
+/// 点检索不弹窗」，日志里全是 `search close fg cls=TXMiniSkin age=0.80`：
+/// 卡弹出后不到 1 秒，QQ 的小窗/Chrome 的重绘窗抢了一次前台，`fg != sr_prev_fg`
+/// 于是不抢、当场收卡，用户看到的就是「没弹，再点一次才出来」。
+/// 现在只看「是不是用户自己点的别处」（①②③），谁来抢都抢回来；用户真点了别处
+/// 一定是 ③ 命中，一秒都不等。
 ///
 /// ⚠️ 抢回来之后**不要**重置 `sr_fg0`：抢失败（Windows 前台锁）时若重置了宽限，
 /// 下一轮要再等 0.45s 才判，retry 又只能再等 1 秒，卡片会多赖 2 秒；
@@ -37579,9 +37944,8 @@ fn sr_fg_maybe_lost(st: &State, hwnd: HWND) -> bool {
 unsafe fn sr_fg_refocus(st: &mut State, hwnd: HWND) -> bool {
     let fg = GetForegroundWindow();
     if now_s() - st.sr_open_at > 2.0
-        || st.sr_fg_retry >= 2
-        || st.sr_prev_fg == 0
-        || fg.0 as isize != st.sr_prev_fg
+        || st.sr_fg_retry >= 3
+        || fg == hwnd
         // 打开后用户真的按过左键（点的是别的地方，卡片内的点击会重新对齐序号）
         // → 这次失焦是意图，别抢
         || LB_DOWN_SEQ.load(Ordering::Relaxed) != st.sr_click_seq
@@ -41516,6 +41880,32 @@ fn main() {
                 eprintln!("读取失败: {e}");
                 std::process::exit(2);
             }
+        }
+        return;
+    }
+    // 诊断：正文索引离屏探针（不进正常流程，不进 UI）。装载 + 查一次，把命中打出来。
+    if let Ok(q) = std::env::var("PIPIE_BODY_PROBE") {
+        let ready = BODY_MAP_READY.load(Ordering::SeqCst);
+        let built = body_load();
+        eprintln!(
+            "[probe] built={:?} map_ready={} map_ready_now={}",
+            built,
+            ready,
+            BODY_MAP_READY.load(Ordering::SeqCst)
+        );
+        let toks: Vec<String> = q.split_whitespace().map(|t| t.to_lowercase()).collect();
+        let hits = body_search(&toks, &std::collections::HashSet::new(), 30);
+        for h in hits.iter().take(8) {
+            eprintln!("[probe] {}", h.path);
+            if let Some(s) = h.snippet.as_ref() {
+                eprintln!("[probe]   {s}");
+            }
+        }
+        eprintln!("[probe] total={}", hits.len());
+        // 量内存用：探针跑完先挂住，外面用 WorkingSetPrivate 采样（= 任务管理器「内存」列）
+        if let Ok(secs) = std::env::var("PIPIE_BODY_PROBE_STAY") {
+            let _ = &hits;
+            std::thread::sleep(std::time::Duration::from_secs(secs.parse().unwrap_or(5)));
         }
         return;
     }
