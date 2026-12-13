@@ -21,14 +21,16 @@ Hover an app to fan out its windows; drag an inner-ring icon to reorder.
 
 Measured on Windows 11 (build 26200), i3-12100F (4C/8T), 16 GB RAM, release build of `PiPie.exe` (3.6 MB).
 
-| State | CPU | Memory (working set) | Commit | Handles | Threads |
+| State | CPU | Memory (Task Manager "Memory" column) | Commit | Handles | Threads |
 | --- | --- | --- | --- | --- | --- |
-| Idle (tray only, 20 s average) | 0.01% | 11.0 MB | 27.9 MB | 554 | 6 |
+| Idle (tray only, v1.4.1) | 0.01% | 1.9 MB | 30.2 MB | 628 | 15 |
+| After the search card maps the full index (v1.4.1) | — | 3.4 MB | 4.2 MB | — | — |
 | Ring open (5 s average) | 2.15% | 4.9 MB | 13.1 MB | 366 | 12 |
 
 - CPU is a share of the whole machine, not of one core.
-- The idle row is measured on v1.3.8: the process keeps the full-disk filename index (~890k entries on this machine, mmap) and the pinyin dictionary resident, so it sits above the 11.4 MB commit of the 1.0 build. That is what makes search instant.
-- The ring-open row is from v1.0.2 (the 745 KB build) and is only an order-of-magnitude reference; the binary has since grown to 3.6 MB and that row has not been re-measured.
+- The "Memory" column is **private working set** (`WorkingSetPrivate`), the number Task Manager shows by default. The filename index (890k entries, 97 MB here) and the body index (30 MB) are memory-mapped read-only, so they do not count toward it — the column stays at a few MB no matter how large the index grows.
+- Idle keeps the mapping of the full-disk index plus **one** directory-watch thread (an I/O completion port that drains change events for all ~90 watched roots). Before 1.4.1 this was one thread per root, and the thread stacks alone pushed commit past 60 MB.
+- The ring-open row is from v1.0.2 (the 745 KB build) and is only an order-of-magnitude reference.
 - The 2% while open comes from software rendering and sampling the desktop behind the glass — frames are redrawn continuously.
 
 ## Features
