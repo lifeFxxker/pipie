@@ -33621,7 +33621,8 @@ fn win_filetime_to_unix(ft: u64) -> u32 {
     secs.min(u32::MAX as u64) as u32
 }
 
-unsafe fn idx_walk(root: &str, idx: &mut FileIdx, stats: &mut IdxStats) {
+/// `deep = false` 时只扫 root 自己的直接子项（文件），不进子目录 —— 文件增删改专用快路径。
+unsafe fn idx_walk(root: &str, idx: &mut FileIdx, stats: &mut IdxStats, deep: bool) {
     use windows::Win32::Storage::FileSystem::{
         FindClose, FindFirstFileW, FindNextFileW, FILE_ATTRIBUTE_DIRECTORY,
         FILE_ATTRIBUTE_REPARSE_POINT, WIN32_FIND_DATAW,
@@ -33657,7 +33658,7 @@ unsafe fn idx_walk(root: &str, idx: &mut FileIdx, stats: &mut IdxStats) {
                 if !is_rep {
                     let nlc = name.to_lowercase();
                     if is_dir {
-                        if !idx_skip_dir(&nlc) {
+                        if deep && !idx_skip_dir(&nlc) {
                             let child = if dir.ends_with('\\') {
                                 format!("{dir}{name}")
                             } else {
@@ -33717,7 +33718,7 @@ pub unsafe fn idx_build_all() -> (FileIdx, IdxStats) {
         if GetDriveTypeW(PCWSTR(w.as_mut_ptr())) != DRIVE_FIXED {
             continue;
         }
-        idx_walk(&root, &mut idx, &mut stats);
+        idx_walk(&root, &mut idx, &mut stats, true);
     }
     idx.built_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -34065,15 +34066,26 @@ impl BaseState {
         BaseState { m, dead: de, ddead: dd, dead_n: 0 }
     }
     fn mark_dir_dead(&mut self, lows: &[String]) {
+        self.mark_dead_impl(lows, false)
+    }
+    /// 浅摘：只摘「这些目录自己的直接条目」，子目录里的内容不动（文件增删改后重扫父目录用）
+    fn mark_shallow_dead(&mut self, lows: &[String]) {
+        self.mark_dead_impl(lows, true)
+    }
+    fn mark_dead_impl(&mut self, lows: &[String], shallow: bool) {
         for d in 0..self.m.ndirs {
             if self.ddead[d >> 6] & (1 << (d & 63)) != 0 {
                 continue;
             }
             let dl = self.m.dir_lc(d);
-            let under = lows.iter().any(|p| {
-                let pb = p.as_bytes();
-                dl == pb || (dl.starts_with(pb) && dl.get(pb.len()) == Some(&b'\\'))
-            });
+            let under = if shallow {
+                lows.iter().any(|p| dl == p.as_bytes())
+            } else {
+                lows.iter().any(|p| {
+                    let pb = p.as_bytes();
+                    dl == pb || (dl.starts_with(pb) && dl.get(pb.len()) == Some(&b'\\'))
+                })
+            };
             if under {
                 self.ddead[d >> 6] |= 1 << (d & 63);
             }
@@ -34572,11 +34584,22 @@ pub fn idx_load() -> Option<FileIdx> {
 // ───────────────────── 实时增量：目录监听 + 脏目录补丁 ─────────────────────
 //
 // 不要求管理员权限（USN 日志普通用户读不了），改用 ReadDirectoryChangesW：
-// 监听 %USERPROFILE%（递归）和各数据盘的顶层目录；收到变化后防抖 2.5 秒，
-// 把"变化的父目录"从索引里摘掉再原地重扫，几秒内就能搜到刚建的文件。
-// 监听溢出 / 变化太碎时退回整盘重建（安全兜底）。
+// 监听 %USERPROFILE%（递归）+ 各固定盘根目录（递归，系统目录事件直接丢弃）；
+// 收到变化后防抖 2.5 秒再补索引：
+//   · 文件新增/修改 → `IDX_SHALLOW`：只非递归重扫父目录（毫秒级），
+//   · 目录新增/改名进来 → `IDX_CHANGED`：递归重扫该目录，
+//   · 删除/改名出去 → `IDX_SHALLOW` + `IDX_DEAD`：父目录非递归重扫 + 整棵子树打墓碑（不用扫盘）。
+// 以前只有一个"深扫父目录"队列：在一个大目录（如 D:\工作）里新建一个文件也要把整棵子树
+// 重扫一遍（实测 6.7 秒），而且监听只在第一次打开检索时才启动 —— 启动后没开过检索就
+// 新建的文件完全不在索引里（用户 2026-12-17 报「新文件检索不到」）。
+// 监听溢出时退回整盘重建（安全兜底）。
 
+/// 深扫队列：需要递归重扫的目录（目录被移入/新建）
 static IDX_CHANGED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// 浅扫队列：只需非递归重扫的父目录（文件增删改）
+static IDX_SHALLOW: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// 墓碑队列：已不存在的路径（小写），整棵子树直接摘掉，不扫盘
+static IDX_TOMB: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 static IDX_OVERFLOW: AtomicBool = AtomicBool::new(false);
 static IDX_LIVE: AtomicBool = AtomicBool::new(false);
 static IDX_SYNCING: AtomicBool = AtomicBool::new(false);
@@ -34697,18 +34720,51 @@ fn idx_dirty_clear() {
     let _ = std::fs::remove_file(idx_dirty_path());
 }
 
-/// 启动时回放上次没落盘的脏目录（只补扫这些目录，避免整盘重建）
+/// 启动时回放上次没落盘的脏目录（只补扫这些目录，避免整盘重建）。
+/// 文件格式：普通路径 = 深扫目录（或已不存在的路径→墓碑）；`~路径` = 只需浅扫的目录（文件增删改）。
 fn idx_dirty_replay() {
     let txt = match std::fs::read_to_string(idx_dirty_path()) {
         Ok(t) => t,
         Err(_) => return,
     };
-    let mut n = 0;
+    let mut deep: Vec<String> = Vec::new();
+    let mut shallow: Vec<String> = Vec::new();
+    let mut dead: Vec<String> = Vec::new();
     for ln in txt.lines() {
         let d = ln.trim();
-        if d.len() > 3 && std::path::Path::new(d).is_dir() {
-            idx_add_changed(d);
-            idx_dirty_note(d);
+        if let Some(p) = d.strip_prefix('~') {
+            if p.len() > 3 && std::path::Path::new(p).is_dir() {
+                shallow.push(p.to_string());
+            }
+        } else if d.len() > 3 {
+            if std::path::Path::new(d).is_dir() {
+                deep.push(d.to_string());
+            } else if d.contains('\\') {
+                // 上次记下的"已删除路径"：回放成墓碑，把旧条目摘掉
+                dead.push(d.to_string());
+            }
+        }
+    }
+    let deep_lc: Vec<String> = deep.iter().map(|d| d.to_lowercase()).collect();
+    let mut n = 0;
+    for d in &deep {
+        if !idx_queue_has(&IDX_CHANGED, d) && idx_add_changed(d) {
+            n += 1;
+        }
+    }
+    for s in &shallow {
+        let sl = s.to_lowercase();
+        // 被深扫覆盖的浅扫直接跳过；进程内队列里已经排着的（浅扫/深扫）也不重复加
+        let covered = deep_lc.iter().any(|p| {
+            sl == *p || (sl.starts_with(p.as_str()) && sl.as_bytes().get(p.len()) == Some(&b'\\'))
+        });
+        if !covered && !idx_queue_has(&IDX_SHALLOW, s) && !idx_queue_has(&IDX_CHANGED, s) && idx_add_shallow(s) {
+            n += 1;
+        }
+    }
+    for d in &dead {
+        let dl = d.to_lowercase();
+        if !idx_queue_has(&IDX_TOMB, &dl) && idx_add_dead(&dl) {
             n += 1;
         }
     }
@@ -34720,22 +34776,70 @@ fn idx_dirty_replay() {
     }
 }
 
-fn idx_add_changed(parent: &str) {
+fn idx_queue_has(q: &std::sync::Mutex<Vec<String>>, p: &str) -> bool {
+    q.lock()
+        .map(|v| v.iter().any(|x| x.eq_ignore_ascii_case(p)))
+        .unwrap_or(false)
+}
+
+fn idx_queue_push(q: &std::sync::Mutex<Vec<String>>, p: &str) {
+    if let Ok(mut v) = q.lock() {
+        if v.len() < 4096 && !v.iter().any(|x| x.eq_ignore_ascii_case(p)) {
+            v.push(p.to_string());
+        }
+    }
+}
+
+/// 深扫：parent 整棵子树重扫（目录新建/移入）
+fn idx_add_changed(parent: &str) -> bool {
     let plc = parent.to_lowercase();
     if parent.is_empty() || idx_path_ignored(&plc) || idx_churn_dir(&plc) {
-        return;
+        return false;
     }
     if std::env::var_os("PIPIE_IDXLOG").is_some() {
         eprintln!("[idx] changed {parent}");
     }
-    if let Ok(mut v) = IDX_CHANGED.lock() {
-        if v.len() < 4096 && !v.iter().any(|x| x.eq_ignore_ascii_case(parent)) {
-            v.push(parent.to_string());
-        }
-    }
+    idx_queue_push(&IDX_CHANGED, parent);
     idx_dirty_note(parent);
     // 监听线程里顺手限频落盘（5s 一次）：即使索引已卸载/进程被强杀，重启也能回放这些目录
     idx_dirty_flush();
+    true
+}
+
+/// 浅扫：parent 只重扫直接子项（文件增删改，毫秒级）
+fn idx_add_shallow(parent: &str) -> bool {
+    let plc = parent.to_lowercase();
+    if parent.is_empty() || idx_path_ignored(&plc) || idx_churn_dir(&plc) {
+        return false;
+    }
+    if std::env::var_os("PIPIE_IDXLOG").is_some() {
+        eprintln!("[idx] touched {parent}");
+    }
+    idx_queue_push(&IDX_SHALLOW, parent);
+    // 落盘用 `~` 前缀区分「只浅扫」：重启回放时别把一个只新增了一个文件的大目录递归重扫
+    idx_dirty_note(&format!("~{parent}"));
+    idx_dirty_flush();
+    true
+}
+
+/// 墓碑：已不存在的路径（大小写随意），不扫盘，只摘条目
+fn idx_add_dead(full: &str) -> bool {
+    let flc = full.to_lowercase();
+    // 删掉的是被忽略目录里的东西（temp/appdata/...）→ 索引里本来就没有，忽略
+    if flc.len() <= 3 || idx_path_ignored(&flc) || idx_churn_dir(&flc) {
+        return false;
+    }
+    idx_queue_push(&IDX_TOMB, &flc);
+    idx_dirty_note(&flc);
+    idx_dirty_flush();
+    true
+}
+
+fn idx_has_pending() -> bool {
+    let ne = |q: &std::sync::Mutex<Vec<String>>| {
+        q.lock().map(|v| !v.is_empty()).unwrap_or(false)
+    };
+    ne(&IDX_CHANGED) || ne(&IDX_SHALLOW) || ne(&IDX_TOMB)
 }
 
 fn idx_notify_dirty() {
@@ -34748,15 +34852,15 @@ fn idx_notify_dirty() {
     }
 }
 
-/// 监听哪些根：用户目录 + 数据盘（非 C）的顶层目录
+/// 监听哪些根：各固定盘根目录（递归）+ 额外指定目录
+///
+/// 以前是「每个盘枚举一级子目录，每个一级目录一个监听槽」，本机 ~95 个根 →
+/// 95 个句柄 + 95×16KB 缓冲，而且**盘根新建的一级目录 / 盘根下的文件根本不在监听范围**。
+/// 现在直接监听盘根（`C:\`、`D:\` …，仅 3~5 个槽），整盘子树全覆盖；
+/// 系统目录（Windows/ProgramData/AppData…）的事件在 `dw_parse` 里直接丢弃，不会进队列。
 unsafe fn idx_watch_roots() -> Vec<String> {
     use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
     let mut out: Vec<String> = Vec::new();
-    if let Ok(up) = std::env::var("USERPROFILE") {
-        if !up.trim().is_empty() {
-            out.push(up.trim().to_string());
-        }
-    }
     if let Ok(extra) = std::env::var("PIPIE_WATCH_EXTRA") {
         for p in extra.split(';') {
             if !p.trim().is_empty() {
@@ -34775,47 +34879,14 @@ unsafe fn idx_watch_roots() -> Vec<String> {
         if GetDriveTypeW(PCWSTR(w.as_mut_ptr())) != 3 {
             continue;
         }
-        let pat = format!("{root}*");
-        let mut wp = wide(&pat);
-        let mut fd = std::mem::zeroed::<windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW>();
-        if let Ok(h) = windows::Win32::Storage::FileSystem::FindFirstFileW(PCWSTR(wp.as_mut_ptr()), &mut fd) {
-            loop {
-                let name = PCWSTR(fd.cFileName.as_ptr()).to_string().unwrap_or_default();
-                let nlc = name.to_lowercase();
-                let sys = matches!(
-                    nlc.as_str(),
-                    "windows"
-                        | "program files"
-                        | "program files (x86)"
-                        | "programdata"
-                        | "$recycle.bin"
-                        | "system volume information"
-                        | "recovery"
-                        | "perflogs"
-                        | "msocache"
-                        | "config.msi"
-                        | "boot"
-                        | "users"
-                );
-                if !name.is_empty()
-                    && name != "."
-                    && name != ".."
-                    && !sys
-                    && (fd.dwFileAttributes
-                        & windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY.0)
-                        != 0
-                    && !idx_skip_dir(&nlc)
-                {
-                    out.push(format!("{root}{name}"));
-                    if out.len() >= 200 {
-                        break;
-                    }
-                }
-                if windows::Win32::Storage::FileSystem::FindNextFileW(h, &mut fd).is_err() {
-                    break;
-                }
+        out.push(root);
+    }
+    // 兜底：盘符枚举失败也别漏了用户目录
+    if out.is_empty() {
+        if let Ok(up) = std::env::var("USERPROFILE") {
+            if !up.trim().is_empty() {
+                out.push(up.trim().to_string());
             }
-            let _ = windows::Win32::Storage::FileSystem::FindClose(h);
         }
     }
     out
@@ -34861,26 +34932,73 @@ unsafe fn dw_arm(slot: *mut DWatchSlot) {
     }
 }
 
-/// 解析一次 `ReadDirectoryChangesW` 的结果，把变化的父目录塞进脏队列
-unsafe fn dw_parse(root: &str, buf: &[u8], ret: usize) {
+/// 解析一次 `ReadDirectoryChangesW` 的结果，按变化类型分派到浅扫/深扫/墓碑队列。
+/// 返回「有没有被采纳的变化」（被忽略目录的事件不算，避免白唤防抖线程）。
+unsafe fn dw_parse(root: &str, buf: &[u8], ret: usize) -> bool {
+    const ACTION_ADDED: u32 = 1;
+    const ACTION_REMOVED: u32 = 2;
+    const ACTION_MODIFIED: u32 = 3;
+    const ACTION_RENAMED_OLD: u32 = 4;
+    const ACTION_RENAMED_NEW: u32 = 5;
+    let mut changed = false;
     let mut off = 0usize;
     while off + 12 <= ret {
         let next = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
         let action = u32::from_le_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]);
         let nlen = u32::from_le_bytes([buf[off + 8], buf[off + 9], buf[off + 10], buf[off + 11]]) as usize;
-        if off + 12 + nlen <= buf.len() && nlen % 2 == 0 {
-            let mut name = String::new();
-            for c in buf[off + 12..off + 12 + nlen].chunks_exact(2) {
-                name.push(u16::from_le_bytes([c[0], c[1]]) as u8 as char);
-            }
-            let _ = action;
+        if off + 12 + nlen <= buf.len() && nlen % 2 == 0 && nlen > 0 {
+            // ⚠️ 必须按 UTF-16 解码：以前写的是 `u16 as u8 as char`，中文文件名的
+            //    高字节被截掉（"新" 0x65B0 → 0xB0），拿去 stat 全部失败。
+            let units: Vec<u16> = buf[off + 12..off + 12 + nlen]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            let name = String::from_utf16_lossy(&units);
             let full = if root.ends_with('\\') {
                 format!("{root}{name}")
             } else {
                 format!("{root}\\{name}")
             };
-            if let Some((parent, _)) = full.rsplit_once('\\') {
-                idx_add_changed(parent);
+            // 父目录（盘根下的文件如 `D:\a.txt` → 父目录是 `D:\`）
+            let t = full.trim_end_matches('\\');
+            let parent = match t.rfind('\\') {
+                Some(i) => {
+                    if i == 2 && t.as_bytes().get(1) == Some(&b':') {
+                        format!("{}\\", &t[..2])
+                    } else {
+                        t[..i].to_string()
+                    }
+                }
+                None => root.to_string(),
+            };
+            let plc = parent.to_lowercase();
+            let ignored = parent.is_empty() || idx_path_ignored(&plc) || idx_churn_dir(&plc);
+            if !ignored {
+                let is_dir = |p: &str| std::fs::metadata(p).map(|m| m.is_dir()).ok();
+                match action {
+                    // 新增 / 改名进来：目录 → 深扫它自己这棵子树；文件 → 浅扫父目录
+                    ACTION_ADDED | ACTION_RENAMED_NEW => match is_dir(&full) {
+                        Some(true) => changed |= idx_add_changed(&full),
+                        Some(false) => changed |= idx_add_shallow(&parent),
+                        None => {
+                            changed |= idx_add_shallow(&parent);
+                            changed |= idx_add_dead(&full);
+                        }
+                    },
+                    // 删除 / 改名出去：父目录浅扫 + 旧路径整棵子树打墓碑（不用扫盘）
+                    ACTION_REMOVED | ACTION_RENAMED_OLD => {
+                        changed |= idx_add_shallow(&parent);
+                        changed |= idx_add_dead(&full);
+                    }
+                    // 修改：文件改内容是常态 → 浅扫父目录；目录自身的 MODIFIED（子项变动带来的
+                    // mtime 变化）不处理 —— 真正的增删都有各自的记录，别再递归重扫整棵子树
+                    ACTION_MODIFIED => {
+                        if is_dir(&full) == Some(false) {
+                            changed |= idx_add_shallow(&parent);
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         if next == 0 {
@@ -34888,6 +35006,7 @@ unsafe fn dw_parse(root: &str, buf: &[u8], ret: usize) {
         }
         off += next;
     }
+    changed
 }
 
 /// 全部目录共用一个完成端口，一个线程收事件（取代以前每根一根线程）
@@ -34919,7 +35038,12 @@ unsafe fn idx_watch_thread(roots: Vec<String>) {
             None,
         ) {
             Ok(h) => h,
-            Err(_) => continue,
+            Err(e) => {
+                if std::env::var_os("PIPIE_IDXLOG").is_some() {
+                    eprintln!("[idx] watch open fail root={root} err={:?}", e.code().0);
+                }
+                continue;
+            }
         };
         let slot = Box::into_raw(Box::new(DWatchSlot {
             h,
@@ -34953,10 +35077,10 @@ unsafe fn idx_watch_thread(roots: Vec<String>) {
             // 溢出 / 句柄失效：本次变化不可靠 → 交给上层限频整盘重建。
             // 不在这里 sleep（睡一下等于所有目录一起瞎 5 秒），直接重新发起监听。
             IDX_OVERFLOW.store(true, Ordering::SeqCst);
-        } else {
-            dw_parse(&(*slot).root, &(*slot).buf, bytes as usize);
+            idx_notify_dirty();
+        } else if dw_parse(&(*slot).root, &(*slot).buf, bytes as usize) {
+            idx_notify_dirty();
         }
-        idx_notify_dirty();
         dw_arm(slot);
     }
 }
@@ -34988,15 +35112,28 @@ fn idx_arena_copy(dst: &mut Vec<u8>, src: &[u8], off: usize, len: usize) -> u32 
 /// 把 prefixes 及其子树从索引里摘掉（不改 built_at）
 /// 把脏目录下的旧条目全部打墓碑（含目录本身）。O(目录数 + 条目数)，不做任何拷贝。
 fn idx_mark_dead(idx: &mut FileIdx, lows: &[String]) {
+    idx_mark_dead_impl(idx, lows, false)
+}
+
+/// 浅摘：只摘这些目录自己的直接条目，子目录不动（浅扫补丁前用）
+fn idx_mark_dead_shallow(idx: &mut FileIdx, lows: &[String]) {
+    idx_mark_dead_impl(idx, lows, true)
+}
+
+fn idx_mark_dead_impl(idx: &mut FileIdx, lows: &[String], shallow: bool) {
     for d in 0..idx.dirs.len() {
         if idx.dirs_lc[d].is_empty() {
             continue;
         }
         let dl = &idx.dirs_lc[d];
-        let under = lows.iter().any(|p| {
-            dl.as_str() == p.as_str()
-                || (dl.starts_with(p.as_str()) && dl.as_bytes().get(p.len()) == Some(&b'\\'))
-        });
+        let under = if shallow {
+            lows.iter().any(|p| dl.as_str() == p.as_str())
+        } else {
+            lows.iter().any(|p| {
+                dl.as_str() == p.as_str()
+                    || (dl.starts_with(p.as_str()) && dl.as_bytes().get(p.len()) == Some(&b'\\'))
+            })
+        };
         if under {
             idx.dirs_lc[d].clear();
             idx.dead_dirs += 1;
@@ -35074,28 +35211,51 @@ fn idx_collapse(mut dirs: Vec<String>) -> Vec<String> {
 }
 
 /// 后台线程：把脏目录补进索引
+fn idx_take_queue(q: &std::sync::Mutex<Vec<String>>) -> Vec<String> {
+    match q.lock() {
+        Ok(mut v) => std::mem::take(&mut *v),
+        Err(e) => std::mem::take(&mut *e.into_inner()),
+    }
+}
+
+fn idx_dedup_ci(v: &mut Vec<String>) {
+    let mut seen = std::collections::HashSet::new();
+    v.retain(|s| seen.insert(s.to_lowercase()));
+}
+
 fn idx_sync_worker() {
-    // 索引已卸载（空闲省内存）：变化保留在 IDX_CHANGED，等下次装载后补
+    // 索引已卸载（空闲省内存）：变化保留在队列里，等下次装载后补
     if !SR_LOADED.load(Ordering::SeqCst) {
         IDX_SYNCING.store(false, Ordering::SeqCst);
         return;
     }
-    let mut dirs: Vec<String> = {
-        match IDX_CHANGED.lock() {
-            Ok(mut v) => std::mem::take(&mut *v),
-            Err(e) => std::mem::take(&mut *e.into_inner()),
-        }
-    };
+    let mut dirs = idx_collapse(idx_take_queue(&IDX_CHANGED));
+    let mut shallow = idx_take_queue(&IDX_SHALLOW);
+    let mut dead = idx_take_queue(&IDX_TOMB);
     let overflow = IDX_OVERFLOW.swap(false, Ordering::SeqCst);
-    dirs = idx_collapse(dirs);
-    if std::env::var_os("PIPIE_IDXLOG").is_some() {
-        eprintln!("[idx] sync dirs={:?}", dirs);
+    // 浅扫目录被某个深扫目录覆盖（同路径或在其子树下）→ 深扫会整棵重扫，浅扫多余
+    if !dirs.is_empty() && !shallow.is_empty() {
+        shallow.retain(|s| {
+            let sl = s.to_lowercase();
+            let db = sl.as_bytes();
+            !dirs.iter().any(|d| {
+                let dl = d.to_lowercase();
+                let pb = dl.as_bytes();
+                db == pb || (db.starts_with(pb) && db.get(pb.len()) == Some(&b'\\'))
+            })
+        });
     }
-    if dirs.is_empty() && !overflow {
+    idx_dedup_ci(&mut shallow);
+    dead.sort();
+    dead.dedup();
+    if std::env::var_os("PIPIE_IDXLOG").is_some() {
+        eprintln!("[idx] sync deep={:?} shallow={:?} dead={:?}", dirs, shallow, dead);
+    }
+    if dirs.is_empty() && shallow.is_empty() && dead.is_empty() && !overflow {
         IDX_SYNCING.store(false, Ordering::SeqCst);
         return;
     }
-    // 通知丢失 / 变化落在卷根：整盘重建兜底，但限频 10 分钟、正文只补脏目录。
+    // 监听溢出：整盘重建兜底，但限频 10 分钟、正文只补脏目录。
     // 2026-11-29：以前每次溢出都整盘重建 + body_build_all，监听覆盖面扩大后频繁溢出 →
     // 长期占满一个核、每分钟重写几十 MB 索引。
     let root_hit = dirs.iter().any(|d| d.len() <= 3);
@@ -35119,9 +35279,13 @@ fn idx_sync_worker() {
                 body_patch(&dirs);
             }
             IDX_SYNCING.store(false, Ordering::SeqCst);
+            let more = idx_has_pending();
             // 整盘重建刚在堆上铺过一套完整索引，还回去
             trim_if_idle();
             unsafe { post(WM_APP_IDXSYNCED, 0, 0); }
+            if more {
+                idx_notify_dirty();
+            }
             return;
         }
         // 冷却中：这次先补能补的目录；另外安排冷却结束后自动补一次整盘
@@ -35134,17 +35298,38 @@ fn idx_sync_worker() {
             });
         }
         dirs.retain(|d| d.len() > 3);
-        if dirs.is_empty() {
+        if dirs.is_empty() && shallow.is_empty() && dead.is_empty() {
             IDX_SYNCING.store(false, Ordering::SeqCst);
             unsafe { post(WM_APP_IDXSYNCED, 0, 0); }
             return;
         }
     }
-    // 按批补丁：每批 64 个目录、批间放掉锁；积压再多也在本轮清完，不用每批等 2.5s 防抖。
-    // 持锁时间短 → 搜索/UI 偶尔拿锁不会被拖住（用户 2026-11-29：点检索卡死几十秒）。
-    let mut remaining = dirs;
     let mut batch_n = 0usize;
     let mut patch_ms = 0f64;
+    // ⓪ 墓碑：已删除 / 改名走的路径，整棵子树直接摘掉（不扫盘）
+    if !dead.is_empty() {
+        let t0 = std::time::Instant::now();
+        {
+            let mut gb = SR_BASE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(bs) = gb.as_mut() {
+                bs.mark_dir_dead(&dead);
+            }
+        }
+        let mut g = SR_IDX.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(idx) = g.as_mut() else {
+            IDX_SYNCING.store(false, Ordering::SeqCst);
+            return;
+        };
+        idx_mark_dead(idx, &dead);
+        if (idx.dead > 20_000 && idx.dead.saturating_mul(6) > idx.len()) || idx.dead_dirs > 20_000 {
+            let fresh = idx_compact(idx);
+            *g = Some(fresh);
+        }
+        patch_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        batch_n += 1;
+    }
+    // ① 深扫：目录新建/移入 → 整棵子树重扫（每批 64 个目录、批间放锁）
+    let mut remaining = dirs;
     while !remaining.is_empty() {
         let part: Vec<String> = if remaining.len() > 64 {
             remaining.split_off(64)
@@ -35157,7 +35342,7 @@ fn idx_sync_worker() {
         let mut stats = IdxStats::default();
         for d in &part {
             if d.len() <= 240 && std::path::Path::new(d).is_dir() {
-                unsafe { idx_walk(d, &mut frag, &mut stats); }
+                unsafe { idx_walk(d, &mut frag, &mut stats, true); }
             }
         }
         // 二阶段（锁内）：旧条目打墓碑 + 追加碎片；只做内存移动，毫秒级
@@ -35189,6 +35374,49 @@ fn idx_sync_worker() {
             std::thread::yield_now();
         }
     }
+    // ② 浅扫：文件增删改 → 只非递归重扫父目录（毫秒级，不再为一个大目录里新建一个文件
+    //    把整棵子树重扫一遍 —— 以前 D:\工作 要 6.7 秒）
+    let mut remaining = shallow;
+    while !remaining.is_empty() {
+        let part: Vec<String> = if remaining.len() > 128 {
+            remaining.split_off(128)
+        } else {
+            std::mem::take(&mut remaining)
+        };
+        let t0 = std::time::Instant::now();
+        let mut frag = FileIdx::new();
+        let mut stats = IdxStats::default();
+        for d in &part {
+            if d.len() <= 240 && std::path::Path::new(d).is_dir() {
+                unsafe { idx_walk(d, &mut frag, &mut stats, false); }
+            }
+        }
+        {
+            let lows: Vec<String> = part.iter().map(|d| d.to_lowercase()).collect();
+            {
+                let mut gb = SR_BASE.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(bs) = gb.as_mut() {
+                    bs.mark_shallow_dead(&lows);
+                }
+            }
+            let mut g = SR_IDX.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(idx) = g.as_mut() else {
+                IDX_SYNCING.store(false, Ordering::SeqCst);
+                return;
+            };
+            idx_mark_dead_shallow(idx, &lows);
+            idx.append_from(&frag);
+            if (idx.dead > 20_000 && idx.dead.saturating_mul(6) > idx.len()) || idx.dead_dirs > 20_000 {
+                let fresh = idx_compact(idx);
+                *g = Some(fresh);
+            }
+        }
+        patch_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        batch_n += 1;
+        if !remaining.is_empty() {
+            std::thread::yield_now();
+        }
+    }
     if std::env::var_os("PIPIE_IDXLOG").is_some() {
         eprintln!("[idx] patch batches={batch_n} ms={patch_ms:.1}");
     }
@@ -35200,11 +35428,26 @@ fn idx_sync_worker() {
     IDX_UNSAVED.store(true, Ordering::SeqCst);
     idx_dirty_flush();
     IDX_SYNCING.store(false, Ordering::SeqCst);
-    let more = IDX_CHANGED.lock().map(|v| !v.is_empty()).unwrap_or(false);
+    let more = idx_has_pending();
     unsafe { post(WM_APP_IDXSYNCED, 0, 0); }
     if more {
         idx_notify_dirty();
     }
+}
+
+/// 立刻补一轮待处理的增量（不等 2.5s 防抖）：打开检索卡时、首次索引装载后调用。
+/// 已有同步线程在跑就直接返回 —— 它收尾时会看到还挂着的队列再通知一轮。
+fn idx_kick_sync_bg() {
+    if !SR_LOADED.load(Ordering::SeqCst) {
+        return;
+    }
+    if !idx_has_pending() {
+        return;
+    }
+    if IDX_SYNCING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(idx_sync_worker);
 }
 // ───────────────────── 正文索引（内容搜索 v1）─────────────────────
 //
@@ -36844,17 +37087,10 @@ fn search_index_boot() {
                 SR_BUILDING.store(false, Ordering::SeqCst);
             }
             SR_LOADING.store(false, Ordering::SeqCst);
-            let has = IDX_CHANGED.lock().map(|v| !v.is_empty()).unwrap_or(false);
-            if has {
-                let mut guard = 0;
-                while IDX_SYNCING.swap(true, Ordering::SeqCst) {
-                    guard += 1;
-                    if guard > 600 {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(300));
-                }
-                idx_sync_worker();
+            // 装载后用期间攒下的变化（浅扫/深扫/墓碑 + 溢出标记）立刻补一轮，别等 2.5s 防抖
+            idx_kick_sync_bg();
+            if IDX_OVERFLOW.load(Ordering::SeqCst) {
+                idx_notify_dirty();
             }
             unsafe { post(WM_APP_IDXSYNCED, 0, 0); }
         });
@@ -36913,6 +37149,12 @@ fn search_index_boot() {
         // 上次没落盘的变更：只补扫这些目录（通常几十个）
         idx_dirty_replay();
         SR_LOADING.store(false, Ordering::SeqCst);
+        // 启动以来监听线程攒下的变化（以及刚回放的脏目录）立刻补一轮：
+        // 开检索时索引就是最新的，不用等 2.5s 防抖
+        idx_kick_sync_bg();
+        if IDX_OVERFLOW.load(Ordering::SeqCst) {
+            idx_notify_dirty();
+        }
     });
 }
 
@@ -37981,6 +38223,8 @@ unsafe fn open_search(st: &mut State) {
     close_note(st);
     SR_CLOSED_AT.store(0, Ordering::SeqCst);
     search_index_boot();
+    // 索引已装载（30s 内重开）：把这段时间攒下的监听变化立刻补进来，别等防抖
+    idx_kick_sync_bg();
     let hwnd = HWND(h as *mut c_void);
     CARD_KIND.store(1, Ordering::Relaxed); // 检索卡：720×520 画布/窗口
     st.sr_shown = true;
@@ -43191,6 +43435,13 @@ fn main() {
         SetWindowLongPtrW(rhwnd, GWLP_USERDATA, p as isize);
         MAIN_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
         RING_HWND.store(rhwnd.0 as isize, Ordering::SeqCst);
+        // 目录监听 + 脏目录回放：**进程一启动就开始**，不再等第一次打开检索。
+        // 以前 `idx_watch_start()` 只在首次 `search_index_boot()`（=第一次开检索）里调用 ——
+        // 开机自启后到第一次搜东西之前新建的文件完全没人监听，磁盘上的旧索引又没有它，
+        // 当天第一次检索必然搜不到新文件（用户 2026-12-17 报）。现在启动即监听，
+        // 变化先攒在队列里（索引没装载时同步线程不干活、只攒着），首次装载后立刻补。
+        idx_watch_start();
+        idx_dirty_replay();
         // 实时玻璃的后台抓屏线程（菜单没开时它挂在条件变量上，0 唤醒）
         glass_live_spawn();
 
