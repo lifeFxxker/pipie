@@ -37055,7 +37055,10 @@ unsafe fn sr_rows_fill(st: &mut State) {
     }
     // ⚠️ 不能 clone：一次命中最多 5 万条，clone 一份就是十几 MB 的 String 堆分配，
     //    下面生成 rows 又是第二份 → 搜索瞬间峰值翻倍（2026-12-08 用户看到 150MB）。
-    //    这里 take 出来直接消费，`sr_hits` 用完是空 Vec（判空改用 `sr_total`）。
+    //    这里 take 出来原地排序、生成 rows，**用完必须放回 `st.sr_hits`** ——
+    //    点表头排序会再次调 `sr_rows_fill`，以前把 hits drain 空了再放回空 Vec，
+    //    第二次进来 `is_empty()` 直接 return，前面刚 clear 的 rows 就没人填 →
+    //    列表整个消失（用户 2026-12-17 报「点时间排序列表就没了」）。
     let mut hits = std::mem::take(&mut st.sr_hits);
     let desc = st.sr_sort_dir;
     match st.sr_sort {
@@ -37110,7 +37113,7 @@ unsafe fn sr_rows_fill(st: &mut State) {
             });
         }
     }
-    for h in hits.drain(..) {
+    for h in hits.iter() {
         // 兼容 / 和 \ 两种分隔符：索引里是反斜杠，但外部注入/异常路径可能用正斜杠
         let dir = match h.path.rfind(|c| c == '\\' || c == '/') {
             Some(p) => h.path[..p].to_string(),
@@ -37118,18 +37121,16 @@ unsafe fn sr_rows_fill(st: &mut State) {
         };
         st.sr_rows.push(SrRow {
             kind: if h.is_dir { 3 } else { 0 },
-            snippet: h.snippet,
-            name: h.name,
+            snippet: h.snippet.clone(),
+            name: h.name.clone(),
             sub: dir,
-            path: h.path,
+            path: h.path.clone(),
             mtime: h.mtime,
             size_kb: h.size_kb,
             count: 0,
         });
     }
-    // 放回空壳但**不留 5 万条容量**：容量本身也要几 MB
-    hits.clear();
-    hits.shrink_to(256);
+    // 排序后的完整命中集必须保留（再次排序 / 切换方向都从这里重建 rows）
     st.sr_hits = hits;
 }
 
