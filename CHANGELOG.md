@@ -3,6 +3,13 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 每个版本的完整发布说明见 [Releases](https://github.com/lifeFxxker/pipie/releases)；1.0 系列的细碎迭代按系列归并。
 
+## [1.4.4] - 2026-12-19
+
+### 修复
+
+- **在应用设置里取消勾选「检索」，重启程序后轮盘上又出现检索图标**：启动时 `load_ini`（负责决定轮盘上补不补内置图标）跑在 `read_persistent`（读设置开关）之前，且它只认 `clip=` / `note=`，不认 `search=`——于是重启时它按缺省值「开」先把「检索」条目写回 `[apps]`，之后设置页才读到 `search=0`（勾选框显示关、图标却在环上）。现在 `load_ini` 一并解析 `search=`，关着时还会把配置里残留的「检索」条目从环上摘掉（与剪贴板同一套规矩）。
+- 顺带修同一类「删了又回来」：`load_ini` 也解析 `clip_app=` / `note_app=` / `sr_app=`（按 × 删掉的内置条目永不再被补回），`save_settings` 补写 `sr_app=`；按 × 删「便签」条目时记 `note_app=2`（之前漏记，重启会被补回）。
+
 ## [1.4.3] - 2026-12-17
 
 ### 修复
