@@ -3,6 +3,17 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 每个版本的完整发布说明见 [Releases](https://github.com/lifeFxxker/pipie/releases)；1.0 系列的细碎迭代按系列归并。
 
+## [1.4.5] - 2026-12-19
+
+### 优化
+
+- **打开应用 / 文件夹更快**：
+  - `.exe` 条目和内环 `.lnk` 快捷方式（非管理员）改为直接 `CreateProcess` 启动，不再绕 `ShellExecute`；实测记事本点击到进程创建完成 203ms → ~85ms，窗口出现 697ms → ~264ms。
+  - `.lnk` 解析结果按「修改时间 + 大小」缓存，热路径不再每次走 COM；已开窗口查找按 PID 缓存进程路径，非 exe 目标直接跳过窗口扫描。
+  - 点击后先派发启动线程再画 loading 帧，loading 渲染不再挡在启动前面。
+  - 外环单击的「等待双击改名」窗口从 450ms 缩短到 350ms（连点两下仍正常进入改名，不会误启动）。
+  - 文件夹仍走 `ShellExecute`（实测直接起 `explorer.exe` 反而慢 200ms+）。
+
 ## [1.4.4] - 2026-12-19
 
 ### 修复

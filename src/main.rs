@@ -7018,13 +7018,15 @@ const DRAG_SEND_ENABLED: bool = false;
 
 /// 双击的时间窗（毫秒）。取系统值但夹一下：太短会误触发，太长会跟「两次单击
 /// 分别执行」冲突（单击是执行应用/关闭菜单，这里必须区别对待）。
-const DBL_MS: f64 = 380.0;
+/// 2026-12-19：380 → 300（外环单击要多等这一整个窗口才能真的启动；300ms 仍覆盖正常双击节奏，
+/// 原来的 450ms 等待明显拖慢外环文件夹/应用的打开）。
+const DBL_MS: f64 = 300.0;
 /// 双击允许的最大位移（px）。手指抖一下就不算了。
 const DBL_SLOP: i32 = 6;
 /// 第一次单击后**等多久**才真的启动应用（毫秒）。必须略大于 `DBL_MS`。
 /// 没有这个延迟，第一击就会启动应用 —— 双击等于「先打开应用再改名」，
 /// 这正是 2026-10-07 用户报的问题（「双击后依然是单击的效果，会打开胶囊对应的应用」）。
-const DBL_WAIT_MS: u32 = (DBL_MS as u32) + 70;
+const DBL_WAIT_MS: u32 = (DBL_MS as u32) + 50;
 
 /// 点击胶囊的结果（决定调用方下一步做什么）。
 #[derive(PartialEq)]
@@ -9634,22 +9636,34 @@ unsafe fn process_image(pid: u32) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..n as usize]).to_ascii_lowercase())
 }
 
-/// 目标 → 「用来找已开窗口的 exe 路径」。
-/// `.lnk` 解析出快捷方式目标；`.exe` 原样；URL / `shell:` / 文件夹 → None（没有可聚焦的进程）。
-unsafe fn resolve_target_exe(target: &str) -> Option<String> {
+/// `.lnk` 的完整解析结果（从加快捷方式启动、找已开窗口都要用）
+#[derive(Clone)]
+struct LnkInfo {
+    exe: String,
+    args: String,
+    workdir: String,
+    runas: bool,
+    show_cmd: u32,
+}
+
+/// `.lnk` 解析缓存：键 = 小写路径，值 = (文件戳, 解析结果)。
+/// 每次呼出轮盘 `refresh_running` 会对每个快捷方式解析一次、点击时 `open_target` 又解析一次；
+/// COM IShellLink 每次都要读盘，缓存后重复呼出/点击几乎零成本（快捷方式被改过 → 文件戳变 → 重新解析）。
+static LNK_CACHE: std::sync::Mutex<Option<std::collections::HashMap<String, (u128, Option<LnkInfo>)>>> =
+    std::sync::Mutex::new(None);
+
+fn lnk_stamp(path: &str) -> Option<u128> {
+    let m = std::fs::metadata(path).ok()?;
+    let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(t.as_nanos() ^ ((m.len() as u128) << 96))
+}
+
+unsafe fn resolve_lnk_uncached(t: &str) -> Option<LnkInfo> {
     use windows::Win32::System::Com::{
         CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ,
     };
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink, SLGP_UNCPRIORITY};
     use windows_core::Interface;
-    let t = target.trim();
-    let low = t.to_ascii_lowercase();
-    if low.ends_with(".exe") {
-        return Some(t.to_string());
-    }
-    if !low.ends_with(".lnk") {
-        return None;
-    }
     let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
     let pf: IPersistFile = link.cast().ok()?;
     let w: Vec<u16> = t.encode_utf16().chain(std::iter::once(0)).collect();
@@ -9658,10 +9672,75 @@ unsafe fn resolve_target_exe(target: &str) -> Option<String> {
     link.GetPath(&mut buf, ptr::null_mut(), SLGP_UNCPRIORITY.0 as u32).ok()?;
     let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
     if n == 0 {
-        None
-    } else {
-        Some(String::from_utf16_lossy(&buf[..n]))
+        return None;
     }
+    let exe = String::from_utf16_lossy(&buf[..n]);
+    let mut abuf = [0u16; 2048];
+    let args = if link.GetArguments(&mut abuf).is_ok() {
+        let an = abuf.iter().position(|&c| c == 0).unwrap_or(0);
+        String::from_utf16_lossy(&abuf[..an])
+    } else {
+        String::new()
+    };
+    let mut wbuf = [0u16; 1024];
+    let workdir = if link.GetWorkingDirectory(&mut wbuf).is_ok() {
+        let wn = wbuf.iter().position(|&c| c == 0).unwrap_or(0);
+        String::from_utf16_lossy(&wbuf[..wn])
+    } else {
+        String::new()
+    };
+    let show_cmd = link.GetShowCmd().map(|v| v.0 as u32).unwrap_or(1);
+    // 快捷方式勾了「以管理员身份运行」→ 必须走 ShellExecute（CreateProcess 会丢提权）
+    let runas = {
+        use windows::Win32::UI::Shell::{IShellLinkDataList, SLDF_RUNAS_USER};
+        link.cast::<IShellLinkDataList>()
+            .ok()
+            .and_then(|dl| dl.GetFlags().ok())
+            .map(|f| f & (SLDF_RUNAS_USER.0 as u32) != 0)
+            .unwrap_or(false)
+    };
+    Some(LnkInfo { exe, args, workdir, runas, show_cmd })
+}
+
+unsafe fn resolve_lnk_info(target: &str) -> Option<LnkInfo> {
+    let t = target.trim();
+    let low = t.to_ascii_lowercase();
+    if !low.ends_with(".lnk") {
+        return None;
+    }
+    let stamp = lnk_stamp(t);
+    if let Some(st) = stamp {
+        if let Ok(g) = LNK_CACHE.lock() {
+            if let Some(map) = g.as_ref() {
+                if let Some((s, info)) = map.get(&low) {
+                    if *s == st {
+                        return info.clone();
+                    }
+                }
+            }
+        }
+    }
+    let info = resolve_lnk_uncached(t);
+    if let Some(st) = stamp {
+        if let Ok(mut g) = LNK_CACHE.lock() {
+            g.get_or_insert_with(std::collections::HashMap::new).insert(low, (st, info.clone()));
+        }
+    }
+    info
+}
+
+/// 目标 → 「用来找已开窗口的 exe 路径」。
+/// `.lnk` 解析出快捷方式目标；`.exe` 原样；URL / `shell:` / 文件夹 → None（没有可聚焦的进程）。
+unsafe fn resolve_target_exe(target: &str) -> Option<String> {
+    let t = target.trim();
+    let low = t.to_ascii_lowercase();
+    if low.ends_with(".exe") {
+        return Some(t.to_string());
+    }
+    if !low.ends_with(".lnk") {
+        return None;
+    }
+    resolve_lnk_info(t).map(|i| i.exe)
 }
 
 /// 从一个路径拿到**进程映像文件名**（小写，只认 `.exe`）。
@@ -9686,6 +9765,8 @@ struct WinSearch<'a> {
     found: Option<HWND>,
     /// 同一程序目录树下的同名 exe（Qoder 的 `.qoder-versions\<ver>\qoder.exe` 这种）
     found_near: Option<HWND>,
+    /// 一次扫描内 PID → 映像路径缓存（Chrome 等一个进程挂很多窗口，不必每个窗口都开句柄查一遍）
+    pids: std::collections::HashMap<u32, Option<String>>,
 }
 
 fn path_base(s: &str) -> &str {
@@ -9773,7 +9854,20 @@ unsafe fn find_window_of_exe(exe: &str) -> Option<HWND> {
         if !is_app_window(hwnd) {
             return BOOL(1);
         }
-        let Some(p) = window_exe(hwnd) else { return BOOL(1) };
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return BOOL(1);
+        }
+        let p = match s.pids.get(&pid) {
+            Some(v) => v.clone(),
+            None => {
+                let v = process_image(pid);
+                s.pids.insert(pid, v.clone());
+                v
+            }
+        };
+        let Some(p) = p else { return BOOL(1) };
         let hit = if s.bare {
             path_base(&p) == s.want
         } else {
@@ -9783,14 +9877,30 @@ unsafe fn find_window_of_exe(exe: &str) -> Option<HWND> {
             s.found = Some(hwnd);
             return BOOL(0);
         }
-        if !s.bare && s.found_near.is_none() && exe_matches_target(hwnd, s.want) {
-            s.found_near = Some(hwnd);
+        // 同一目录树下的同名 exe（复用上面已取到的 p，不再重复查进程）
+        if !s.bare && s.found_near.is_none() {
+            let t = s.want;
+            let ok = p == t || {
+                let base = path_base(&p);
+                base == path_base(t) && {
+                    let dir = path_parent(t);
+                    !dir.is_empty()
+                        && p.starts_with(dir)
+                        && matches!(p.as_bytes().get(dir.len()), Some(b'\\') | Some(b'/'))
+                }
+            };
+            if ok {
+                s.found_near = Some(hwnd);
+            }
         }
         BOOL(1)
     }
     let want = exe.trim().to_ascii_lowercase();
+    if !want.ends_with(".exe") {
+        return None; // 不是 exe（文件夹 / shell: / URL）→ 不可能有能聚焦的窗口，别白扫
+    }
     let bare = !want.contains('\\') && !want.contains('/');
-    let mut s = WinSearch { want: want.as_str(), bare, found: None, found_near: None };
+    let mut s = WinSearch { want: want.as_str(), bare, found: None, found_near: None, pids: std::collections::HashMap::new() };
     let _ = EnumWindows(Some(cb), LPARAM(&mut s as *mut _ as isize));
     s.found.or(s.found_near)
 }
@@ -10807,7 +10917,53 @@ unsafe fn update_exempt(st: &State) {
 
 // ───────────────────── 执行 ─────────────────────
 
-/// 「打开」本体：程序已经在跑就只置前窗口，否则 `ShellExecuteW`。
+/// 直接 CreateProcess 启动一个 `.exe`（比 ShellExecute 快 100~300ms：不走 shell 解析/COM）。
+/// 失败返回 Win32 错误码 —— 调用方必须退回 ShellExecute（提权 740、UWP 别名、App Paths 等只能走 shell）。
+/// `show_cmd` 对应 STARTUPINFO.wShowWindow（快捷方式可指定最小化等；1=SW_SHOWNORMAL）。
+unsafe fn spawn_exe_direct(exe: &str, args: &str, workdir: &str, show_cmd: u32) -> Result<(), u32> {
+    use windows::Win32::System::Threading::{
+        CreateProcessW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTF_USESHOWWINDOW,
+        STARTUPINFOW,
+    };
+    let exe = exe.trim().trim_matches('"');
+    let mut cmdline = format!("\"{}\"", exe);
+    let a = args.trim();
+    if !a.is_empty() {
+        cmdline.push(' ');
+        cmdline.push_str(a);
+    }
+    let app_w = wide(exe);
+    let mut cmd_w = wide(&cmdline);
+    let cwd_w = wide(workdir);
+    let mut si = STARTUPINFOW::default();
+    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    if (1..=11).contains(&show_cmd) {
+        si.dwFlags |= STARTF_USESHOWWINDOW;
+        si.wShowWindow = show_cmd as u16;
+    }
+    let mut pi = PROCESS_INFORMATION::default();
+    match CreateProcessW(
+        PCWSTR(app_w.as_ptr()),
+        PWSTR(cmd_w.as_mut_ptr()),
+        None,
+        None,
+        false,
+        PROCESS_CREATION_FLAGS(0),
+        None,
+        if workdir.is_empty() { PCWSTR::null() } else { PCWSTR(cwd_w.as_ptr()) },
+        &si,
+        &mut pi,
+    ) {
+        Ok(_) => {
+            let _ = CloseHandle(pi.hProcess);
+            let _ = CloseHandle(pi.hThread);
+            Ok(())
+        }
+        Err(e) => Err(e.code().0 as u32),
+    }
+}
+
+/// 「打开」本体：程序已经在跑就只置前窗口，否则启动。
 /// ⚠️ **不含**网址的「已开着就切过去」判定 —— 那条由 `launch()`（同步入口）或
 ///    `switch_bg()`（点击路径的异步查询）负责；查过之后的第二次打开必须走这里，
 ///    否则会在 UI 线程上再联网抓一遍标题（= 环冻住 1~3 秒）。
@@ -10819,7 +10975,8 @@ fn open_target(target: &str) {
         // 目标程序**已经在跑** → 只把它的窗口弹到最前，不再重复启动。
         // ⚠️ 置前必须**复核结果**：被 UIPI/虚拟桌面/挂起窗口挡住时 focus_window 会静默失败，
         //    直接 return 就是用户报的「点了打不开」。失败就走真正的启动。
-        if let Some(exe) = resolve_target_exe(target) {
+        let exe_opt = resolve_target_exe(target);
+        if let Some(exe) = exe_opt {
             if let Some(hw) = find_window_of_exe(&exe) {
                 if focus_verified(hw) {
                     println!("[*] 聚焦已开窗口 · {target}");
@@ -10828,6 +10985,31 @@ fn open_target(target: &str) {
                 diag_line(&format!("{}\radial_log.txt", log_dir()), &format!("LAUNCH focus failed → start · {target}"));
             }
         }
+        let low = target.trim().to_ascii_lowercase();
+        // ── 快速启动：能直接 CreateProcess 的就不绕 shell ──
+        // ① `.exe` 本体 → 直接起（实测记事本 58ms vs ShellExecute 180~270ms，窗口早出现 200~300ms）
+        if low.ends_with(".exe") && std::path::Path::new(target.trim()).is_file() {
+            match spawn_exe_direct(target.trim(), "", &target_dir(target), 1) {
+                Ok(()) => return,
+                Err(code) => diag_line(&format!("{}\radial_log.txt", log_dir()), &format!("LAUNCH direct exe err={code} → shell · {target}")),
+            }
+        }
+        // ② `.lnk` 快捷方式 → 解析出目标 exe/参数/工作目录/最小化标志，非管理员快捷方式直接起；
+        //    带「以管理员身份运行」、指向非 exe（UWP/文件夹等）或解析失败 → 走 ShellExecute
+        if low.ends_with(".lnk") {
+            if let Some(info) = resolve_lnk_info(target) {
+                let il = info.exe.to_ascii_lowercase();
+                if il.ends_with(".exe") && !info.runas && std::path::Path::new(&info.exe).is_file() {
+                    let wd = if info.workdir.trim().is_empty() { target_dir(&info.exe) } else { info.workdir.clone() };
+                    match spawn_exe_direct(&info.exe, &info.args, &wd, info.show_cmd) {
+                        Ok(()) => return,
+                        Err(code) => diag_line(&format!("{}\radial_log.txt", log_dir()), &format!("LAUNCH direct lnk err={code} → shell · {target}")),
+                    }
+                }
+            }
+        }
+        // ③ 文件夹不走 CreateProcess(explorer.exe)：实测窗口出现比 ShellExecute 慢 200ms+
+        //    （explorer.exe 新进程要重新引导；ShellExecute 直接找已运行的 explorer 开窗），继续走 ShellExecute。
         let p = wide(target);
         let dir = target_dir(target);
         let dp = wide(&dir);
@@ -11240,8 +11422,9 @@ fn commit(st: &mut State) {
             if it.kind == 1 {
                 let (target, relaunch, name, hw) =
                     (it.target.clone(), it.relaunch.clone(), it.name.clone(), it.live_hwnd);
-                start_loading(st, ai, ci, LOAD_KIND_WINDOW);
+                // 先派后台线程、再画 loading 帧：画一帧要几毫秒，不该排在真正启动前面
                 run_action_async(LOAD_KIND_WINDOW, target, hw, relaunch, name);
+                start_loading(st, ai, ci, LOAD_KIND_WINDOW);
                 return;
             }
         }
@@ -11255,10 +11438,11 @@ fn commit(st: &mut State) {
     if let Some((ai, ci, label, target)) = action.clone() {
         if is_url(&target) && unsafe { !windows_of_class("Chrome_WidgetWin_1", true).is_empty() } {
             if let Some(cix) = ci {
-                start_loading(st, ai, cix, LOAD_KIND_URL);
+                // 先让后台线程去查/切标签，再画 loading 帧（同普通条目：别让画帧挡在启动前面）
                 st.loading_url = target.clone();
                 println!("[*] 查询是否已打开 · {label}");
                 switch_bg(target);
+                start_loading(st, ai, cix, LOAD_KIND_URL);
                 return;
             }
         }
@@ -11268,9 +11452,11 @@ fn commit(st: &mut State) {
         // 普通条目（内环应用本体 / 外环快捷方式、文件夹）：启动同样是"慢操作" ——
         // `.lnk` 解析要 COM、命中已开窗口要 EnumWindows，慢起来就是「点了没反应」。
         // 内环用 `LOADING_HUB` 哨兵 → 图标位置显示跳动的点（外环则是胶囊文字位置）。
-        start_loading(st, ai, ci.unwrap_or(LOADING_HUB), LOAD_KIND_LAUNCH);
+        // 先派后台线程、再画 loading 帧：画帧（实测 2~6ms，玻璃/高负载时更久）不排在真正启动前面。
+        // 线程即使瞬间完成，`WM_APP_LAUNCHED` 也是排队消息，要等这里的 start_loading 设好状态才会被处理。
         println!("[*] 启动 · {label}");
         run_action_async(LOAD_KIND_LAUNCH, target, 0, String::new(), String::new());
+        start_loading(st, ai, ci.unwrap_or(LOADING_HUB), LOAD_KIND_LAUNCH);
         return;
     }
 
