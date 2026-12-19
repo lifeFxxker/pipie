@@ -13220,16 +13220,25 @@ unsafe fn load_ini(st: &mut State) {
                     continue;
                 }
                 if mode == 0 {
-                    // ⚠️ 这里只多认 `clip=` / `note=`：环上那两条内置图标该补还是该摘，必须在
+                    // ⚠️ 环上那三条内置图标（剪贴板 / 便签 / 检索）该补还是该摘，必须在
                     // **本函数**就能判定 —— `read_persistent` 跑在 `load_ini` 之后，
                     // 靠它的缺省值会先按「开」补错一次（2026-11-01 的坑：`clip=0` 重启后图标又回来了；
-                    // 便签 `note=0` 同理，2026-11-13 一并修）。
+                    // 便签 `note=0` 同理，2026-11-13 一并修；检索 `search=0` 与 2026-12-19 同因）。
+                    // 同理 `*_app=2`（用户自己按 × 删过该条目，永不再补）也必须先读到。
                     if let Some((k, v)) = line.split_once('=') {
                         let (k, v) = (k.trim(), v.trim());
                         if k.eq_ignore_ascii_case("clip") {
                             st.cl_on = v != "0";
                         } else if k.eq_ignore_ascii_case("note") {
                             st.note_on = v != "0";
+                        } else if k.eq_ignore_ascii_case("search") {
+                            st.sr_on = v != "0";
+                        } else if k.eq_ignore_ascii_case("clip_app") {
+                            st.clip_app = v.parse::<u8>().unwrap_or(0).min(2);
+                        } else if k.eq_ignore_ascii_case("note_app") {
+                            st.note_app = v.parse::<u8>().unwrap_or(0).min(2);
+                        } else if k.eq_ignore_ascii_case("sr_app") {
+                            st.sr_app = v.parse::<u8>().unwrap_or(0).min(2);
                         }
                     }
                     continue;
@@ -13344,14 +13353,19 @@ unsafe fn load_ini(st: &mut State) {
         load_ini(st);
         return;
     }
-    if st.sr_on
-        && st.sr_app < 2
-        && st.apps.len() < MAX_APPS
-        && !st.apps.iter().any(|a| a.target == "@act:search")
-    {
-        ini_insert_app(&st.ini_path, "检索", "@act:search");
-        load_ini(st);
-        return;
+    if st.sr_on {
+        if st.sr_app < 2
+            && st.apps.len() < MAX_APPS
+            && !st.apps.iter().any(|a| a.target == "@act:search")
+        {
+            ini_insert_app(&st.ini_path, "检索", "@act:search");
+            load_ini(st);
+            return;
+        }
+    } else {
+        // 关着 = 「不展示」：配置里还存着那条（旧版本误补 / 手动写的）也要摘掉，
+        // 否则环上会留一个按不出来的图标（和下面剪贴板同一套规矩）。
+        hide_search_ring(st);
     }
     if st.cl_on {
         if st.clip_app < 2
@@ -23694,6 +23708,9 @@ unsafe fn s_do_del(st: &mut State, t: Ctl) {
             if st.apps.get(ai).map(|a| a.target == "@act:search").unwrap_or(false) {
                 st.sr_app = 2;
             }
+            if st.apps.get(ai).map(|a| a.target == "@act:note").unwrap_or(false) {
+                st.note_app = 2;
+            }
             st.apps.remove(ai);
             if st.set_expanded == ai {
                 st.set_expanded = usize::MAX;
@@ -24572,6 +24589,7 @@ unsafe fn save_settings(st: &State) {
     out.push_str(&format!("note={}\r\n", b(st.note_on)));
     out.push_str(&format!("sr_preview={}\r\n", b(st.sr_click_preview)));
     out.push_str(&format!("search={}\r\n", b(st.sr_on)));
+    out.push_str(&format!("sr_app={}\r\n", st.sr_app));
     out.push_str(&format!("sr_ring_pos={}\r\n", st.sr_ring_pos));
     // 自定义检索范围：一条一个目录（顺序即用户添加顺序）
     for r in st.sr_roots.iter() {
