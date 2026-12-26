@@ -1107,6 +1107,9 @@ struct State {
     sr_drag: bool,
     /// 停手 240ms 后才补正文检索（打字时不扫正文，省几十毫秒）
     sr_body_ok: bool,
+    /// 检索范围：0 = 标题（名称，默认），1 = 正文（只搜正文内容）
+    /// 用户 2026-12-26 拍板：做成与「常用类型」「筛选」平级的胶囊，正文态只搜正文、不混名称
+    sr_fwhere: u8,
     /// 打字防抖：55ms 内没有新输入才真正检索（每次全盘扫描 ~30-40ms，别按每个字跑）
     sr_search_pend: bool,
     /// 上次实际检索的「查询+筛选」签名：同签名重搜（正文补搜/索引同步）保留滚动位置
@@ -1811,6 +1814,7 @@ impl State {
             sr_anchor: 0,
             sr_drag: false,
             sr_body_ok: true,
+            sr_fwhere: 0,
             sr_search_pend: false,
             sr_applied_key: String::new(),
             sr_types: Vec::new(),
@@ -19042,7 +19046,8 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 eprintln!("[idx] synced shown={} q={:?} rows={}", st.sr_shown, st.sr_q, st.sr_rows.len());
             }
             if st.sr_shown && SR_READY.load(Ordering::Relaxed) {
-                if !st.sr_q.trim().is_empty() {
+                // 空查询 + 筛选条件也是有效视图，索引同步后一起刷新
+                if !st.sr_q.trim().is_empty() || sr_filter_n(st) > 0 || !st.sr_types.is_empty() {
                     sr_apply(st);
                 }
                 search_present(st);
@@ -19197,6 +19202,16 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     .unwrap_or(0),
                 43 => store_dead_count(),
                 44 => store_live_count(),
+                // 仅测试：首/末行的 mtime，用于断言「最近改动」视图按时间倒序
+                45 => st.sr_rows.first().map(|r| r.mtime as usize).unwrap_or(0),
+                46 => st.sr_rows.last().map(|r| r.mtime as usize).unwrap_or(0),
+                // 仅测试：标题/正文模式 + 胶囊中心
+                47 => st.sr_fwhere as usize,
+                48 => {
+                    let r = unsafe { sr_where_chip_rect(st.c_lo_dc, st) };
+                    (((((r.top + r.bottom) / 2) as usize) << 16)
+                        | (((r.left + r.right) / 2) as usize & 0xFFFF)) as usize
+                }
                 26..=29 => {
                     // 筛选面板 rect（左/上/右/下）
                     let (panel, _) = unsafe { sr_filter_panel_rects(st.c_lo_dc, st) };
@@ -34388,6 +34403,151 @@ pub fn idx_search_store(query: &str, limit: usize, now: u32) -> Vec<FileHit> {
     hits
 }
 
+/// 空查询 + 筛选条件时的「最近改动」视图上限（不追求全量，够一屏滚几页即可）。
+const SR_RECENT_LIMIT: usize = 200;
+
+/// 单来源的「最近改动」粗筛：只碰整数列 + 零分配字节切片，把 Top-N 的
+/// `(mtime, src, i)` 压进小顶堆，绝不在这里拼完整路径。
+fn recent_consider<V: IdxView + ?Sized>(
+    v: &V,
+    src: u8,
+    st: &State,
+    lim: u64,
+    root_bytes: &[&[u8]],
+    top: &mut std::collections::BinaryHeap<std::cmp::Reverse<(u32, u8, usize)>>,
+    limit: usize,
+) {
+    for i in 0..v.n() {
+        if !v.live(i) || v.is_dir(i) {
+            continue;
+        }
+        let mt = v.mtime(i);
+        if mt == 0 || (lim > 0 && (mt as u64) < lim) {
+            continue;
+        }
+        if st.sr_fsize != 0 {
+            let kb = v.size_kb(i);
+            let ok = match st.sr_fsize {
+                1 => kb < 100,
+                2 => (100..=10240).contains(&kb),
+                _ => kb > 10240,
+            };
+            if !ok {
+                continue;
+            }
+        }
+        // 范围粗筛（宁宽勿漏）：目录边界的精确判定放到入围后统一做
+        if !root_bytes.is_empty() {
+            let d = v.dir_lc(v.dir_id(i) as usize);
+            if !root_bytes.iter().any(|r| d.starts_with(r)) {
+                continue;
+            }
+        }
+        // 类型粗筛：只按文件名的扩展名，不拼完整路径
+        if !st.sr_types.is_empty() && !st.sr_types.contains(&SR_T_FOLDER) {
+            let name = std::str::from_utf8(v.name(i)).unwrap_or("");
+            let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+            let ok = st.sr_types.iter().any(|&t| {
+                SR_TYPES
+                    .get(t as usize)
+                    .map_or(true, |(_, exts)| exts.iter().any(|x| *x == ext))
+            });
+            if !ok {
+                continue;
+            }
+        }
+        if top.len() < limit {
+            top.push(std::cmp::Reverse((mt, src, i)));
+        } else if let Some(&std::cmp::Reverse(oldest)) = top.peek() {
+            if mt > oldest.0 {
+                top.pop();
+                top.push(std::cmp::Reverse((mt, src, i)));
+            }
+        }
+    }
+}
+
+/// 空查询 + 筛选条件时的「最近改动」视图（纯只读，绝不写 `files.idx`）。
+///
+/// 双源遍历（mmap 主索引 + 内存 overlay），走 `IdxView` 与筛选面板同一套口径：
+/// 时间/大小/类型/范围先用零分配的整数列粗筛，小顶堆保 Top-200，
+/// 最后**只在入围的 200 条上**拼 `path_of()`，并用 `sr_filter_ok` /
+/// `sr_types_ok` / `sr_in_roots` 精确复核（与有关键词时完全一致）。
+///
+/// ⚠️ 目录在索引里没有 mtime（`sr_fmt_date` 对 0 留空），按时间排必然沉底，
+///    所以这里直接排除目录；`sr_fscope==2`（只看文件夹）由 `sr_apply` 拦下并提示。
+fn idx_recent_store(st: &State, limit: usize, now: u32) -> Vec<FileHit> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let now64 = now as u64;
+    let lim = match st.sr_ftime {
+        1 => sr_day_start(),
+        2 => now64.saturating_sub(7 * 86400),
+        3 => now64.saturating_sub(30 * 86400),
+        _ => 0,
+    };
+    let roots: Vec<String> = st.sr_roots.iter().map(|r| sr_root_key(r)).collect();
+    let root_bytes: Vec<&[u8]> = roots.iter().map(|r| r.as_bytes()).collect();
+    // 精确复核（sr_types_ok / sr_in_roots）可能剔掉粗筛入围的边界条目，
+    // 多留 16 个候选再截断，保证凑满 limit。
+    let coarse = limit + 16;
+    let mut top: std::collections::BinaryHeap<std::cmp::Reverse<(u32, u8, usize)>> =
+        std::collections::BinaryHeap::new();
+    let mut out: Vec<FileHit> = Vec::with_capacity(limit);
+    {
+        let gb = SR_BASE.lock().unwrap_or_else(|e| e.into_inner());
+        let gi = SR_IDX.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(b) = gb.as_ref() {
+            recent_consider(&BaseView { b }, 0, st, lim, &root_bytes, &mut top, coarse);
+        }
+        if let Some(o) = gi.as_ref() {
+            recent_consider(o, 1, st, lim, &root_bytes, &mut top, coarse);
+        }
+        // into_sorted_vec 是小顶堆升序 → rev 得 mtime 从新到旧
+        for std::cmp::Reverse((mt, src, i)) in top.into_sorted_vec().into_iter().rev() {
+            let (path, name, size_kb) = if src == 0 {
+                let v = BaseView { b: gb.as_ref().unwrap() };
+                (
+                    v.path_of(i),
+                    String::from_utf8_lossy(v.name(i)).into_owned(),
+                    v.size_kb(i),
+                )
+            } else {
+                let v = gi.as_ref().unwrap();
+                (
+                    v.path_of(i),
+                    String::from_utf8_lossy(v.name(i)).into_owned(),
+                    v.size_kb(i),
+                )
+            };
+            let hit = FileHit {
+                score: 0,
+                path,
+                name,
+                mtime: mt,
+                size_kb,
+                is_dir: false,
+                snippet: None,
+            };
+            if !sr_types_ok(&hit.path, false, &st.sr_types) {
+                continue;
+            }
+            if !sr_filter_ok(st, &hit) {
+                continue;
+            }
+            if !sr_in_roots(&hit.path, &roots) {
+                continue;
+            }
+            out.push(hit);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    out
+}
+
 fn body_candidates_from<V: IdxView + ?Sized>(v: &V, lows: Option<&[String]>, out: &mut Vec<(String, u32)>) {
     for i in 0..v.n() {
         if !v.live(i) {
@@ -34450,6 +34610,13 @@ fn idx_store_take_merged() -> FileIdx {
 
 /// 保存为 v4 并重映射为主索引；新变更（保存期间）留在 overlay 里，随后补记主索引墓碑。
 fn idx_store_save(install: bool) -> bool {
+    // ⚠️ 护栏：主索引没装载时 `merged` 只有 overlay 那几百/几千条，
+    //    直接写盘会把盘上 89 万条 files.idx 抹成空壳（2026-12-24 真机就发生过：
+    //    索引变成 256B / 0 条，搜「11」名称零命中→全靠正文补搜刷了 60 条噪声）。
+    //    变更已按 5s 记在 dirty_dirs.txt，等主索引装载后再合并保存，这里直接放弃。
+    if !SR_BASE.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        return false;
+    }
     let mut merged = idx_store_take_merged();
     let dirty = idx_dirty_take();
     let ok = idx_save(&merged).is_ok();
@@ -36885,6 +37052,13 @@ unsafe fn sr_type_chip_rect(dc: HDC, st: &State) -> RECT {
     RECT { left: fr.left - 6 - w, top: fr.top, right: fr.left - 6, bottom: fr.bottom }
 }
 
+/// 「标题 / 正文」胶囊（排在最左，与「常用类型」「筛选」平级；宽度固定不跳动）
+unsafe fn sr_where_chip_rect(dc: HDC, st: &State) -> RECT {
+    let tr = sr_type_chip_rect(dc, st);
+    let w = s_text_w(dc, "标题", st.cf_small) + 20;
+    RECT { left: tr.left - 6 - w, top: tr.top, right: tr.left - 6, bottom: tr.bottom }
+}
+
 /// 「胶囊 + 缝隙 + 面板」的整块热区：鼠标从胶囊移向面板的 6px 缝里不能判成离开
 unsafe fn sr_type_zone(dc: HDC, st: &State) -> RECT {
     let chip = sr_type_chip_rect(dc, st);
@@ -37585,7 +37759,8 @@ unsafe fn sr_apply(st: &mut State) {
     // 同签名重搜（正文补搜 240ms / 索引同步）不该把列表打回顶部：保留选中行与滚动量。
     // 只有查询或筛选条件真变了才归零。
     let key = format!(
-        "{}|{:?}|{}/{}/{}|{}",
+        "{}|{}|{:?}|{}/{}/{}|{}",
+        st.sr_fwhere,
         q,
         st.sr_types,
         st.sr_ftime,
@@ -37613,26 +37788,61 @@ unsafe fn sr_apply(st: &mut State) {
             let _ = KillTimer(HWND(h as *mut c_void), TIMER_SR_TIP);
         }
     }
+    let t0 = std::time::Instant::now();
+    let now = unix_now() as u32;
     if q.is_empty() {
-        st.sr_note.clear();
-        st.sr_total = 0;
+        if st.sr_fwhere == 1 {
+            // 正文模式必须有关键词，空查询不出「最近改动」视图
+            st.sr_note = "正文请输关键词".to_string();
+            st.sr_total = 0;
+            st.sr_multi.clear();
+            return;
+        }
+        // 空查询 + 无筛选 = 保持干净空表（原行为）；
+        // 空查询 + 有筛选/类型/范围 = 「最近改动」视图，结果直接喂给原有结果集，
+        // 表头排序 / 滚动条 / 多选 / 复制路径 / 拖出 / 预览全部自动复用。
+        if sr_filter_n(st) == 0 && st.sr_types.is_empty() {
+            st.sr_note.clear();
+            st.sr_total = 0;
+            st.sr_multi.clear();
+            return;
+        }
+        if st.sr_fscope == 2 {
+            // 目录在索引里没有 mtime（见 sr_fmt_date），按时间排没有意义
+            st.sr_total = 0;
+            st.sr_multi.clear();
+            st.sr_note = "目录请输关键词".to_string();
+            return;
+        }
+        let hits = idx_recent_store(st, SR_RECENT_LIMIT, now);
+        st.sr_total = hits.len();
+        st.sr_hits = hits;
+        st.sr_note = format!("{:.0}ms", t0.elapsed().as_secs_f32() * 1000.0);
+        sr_rows_fill(st);
+        if keep && !st.sr_rows.is_empty() {
+            let n = st.sr_rows.len();
+            st.sr_sel = old_sel.min(n - 1);
+            st.sr_scroll = old_scroll.min(st.sr_sel);
+        }
         return;
     }
-    let t0 = std::time::Instant::now();
     let lim = if sr_filter_n(st) > 0 || !st.sr_types.is_empty() { SR_LIMIT * 4 } else { SR_LIMIT };
-    let mut hits = idx_search_store(&q, lim, unix_now() as u32);
-    // 自定义检索范围：先按范围收窄名字命中，正文补搜的触发条件才准
-    // （范围为空 = 全盘，`sr_in_roots` 一律返回真）
     let roots: Vec<String> = st.sr_roots.iter().map(|r| sr_root_key(r)).collect();
-    if !roots.is_empty() {
-        hits.retain(|h| sr_in_roots(&h.path, &roots));
-    }
-    // 正文命中（名字没搜到、但内容里有的文档）
-    if st.sr_body_ok && q.chars().count() >= 2 && hits.len() < 30 {
+    // 用户 2026-12-26 拍板：标题/正文做成平级胶囊，标题（默认）只扫 files.idx 名称，
+    // 正文态只扫 body.idx 内容、不混名称命中 —— 两条路完全互斥，互不污染。
+    let mut hits = if st.sr_fwhere == 1 {
+        Vec::new()
+    } else {
+        let mut h = idx_search_store(&q, lim, now);
+        if !roots.is_empty() {
+            h.retain(|x| sr_in_roots(&x.path, &roots));
+        }
+        h
+    };
+    if st.sr_fwhere == 1 && st.sr_body_ok && q.chars().count() >= 2 {
         if !BODY_READY.load(Ordering::Relaxed) && !BODY_MAP_READY.load(Ordering::Relaxed) {
-            // 正文索引懒建：只有真的遇到「名字命中不够」才建一次，后台低优先级 +
-            // 限额 5000 篇并落盘。文件名检索走 idx_search_store 那条路，完全不等它；
-            // 建好之前正文结果暂时缺席，但名字结果照常出。
+            // 正文索引懒建：只有用户主动切到「正文」才建一次，后台低优先级 +
+            // 限额 5000 篇并落盘。标题态完全不碰 body.idx。
             //
             // ⚠️ 先尝试**装载**已落盘的 body.idx：检索卡闲置卸载（`search_index_unload`）
             // 之后 BODY_READY 是 false，以前这里直接 `body_build_all(5000)` —— 等于卸载
@@ -37655,22 +37865,16 @@ unsafe fn sr_apply(st: &mut State) {
         } else {
             let toks: Vec<String> = q.split_whitespace().map(|t| t.to_lowercase()).collect();
             if !toks.is_empty() {
-                let excl: std::collections::HashSet<String> =
-                    hits.iter().map(|h| h.path.to_lowercase()).collect();
-                let mut bh = body_search(&toks, &excl, 60);
+                let mut bh = body_search(&toks, &std::collections::HashSet::new(), SR_RECENT_LIMIT);
                 // 正文命中同样只留范围内的（body_search 里没有范围概念）
                 if !roots.is_empty() {
                     bh.retain(|h| sr_in_roots(&h.path, &roots));
                 }
-                if !bh.is_empty() {
-                    hits.append(&mut bh);
-                    hits.sort_by(|a, b| b.score.cmp(&a.score).then(b.mtime.cmp(&a.mtime)));
-                    hits.truncate(SR_LIMIT);
-                }
+                hits = bh;
             }
         }
     }
-    // 类型/筛选对「名字命中 + 正文命中」统一生效（正文命中以前会漏过滤）
+    // 类型/筛选对两条路统一生效
     if !st.sr_types.is_empty() {
         hits.retain(|h| sr_types_ok(&h.path, h.is_dir, &st.sr_types));
     }
@@ -37799,9 +38003,9 @@ unsafe fn search_draw(st: &mut State, dc: HDC) {
     };
     let ir = sr_input_rect();
     {
-        // 索引状态贴着「常用类型」胶囊的左边（右缘是芯片区，以前贴 sheet 右缘
+        // 索引状态贴着「标题/正文」胶囊的左边（右缘是芯片区，以前贴 sheet 右缘
         // 会从筛选胶囊旁边露出半截字——用户 2026-12-05 截图报）
-        let info_right = sr_type_chip_rect(st.c_lo_dc, st).left - 10;
+        let info_right = sr_where_chip_rect(st.c_lo_dc, st).left - 10;
         let info_r = RECT { left: ir.right + 6, top: ir.top, right: info_right, bottom: ir.bottom };
         c_text(dc, &info, info_r, mixc(pal.edge, pal.ink, 0.30), st.cf_small, 2);
     }
@@ -37839,8 +38043,15 @@ unsafe fn search_draw(st: &mut State, dc: HDC) {
         c_line(dc, caret_x, ir.top + 10, caret_x, ir.bottom - 10, 1 + SS, pal.ink);
     }
 
-    // 「常用类型」：多选类型（空 = 全部）；「筛选」：时间/大小/范围
+    // 「标题/正文」：平级切换（默认标题）；「常用类型」：多选类型；「筛选」：时间/大小/范围
     {
+        let wr = sr_where_chip_rect(st.c_lo_dc, st);
+        let on = st.sr_fwhere == 1;
+        let bg = if on { pal.ink } else { mixc(pal.paper, pal.ink, 0.10) };
+        let fg = if on { pal.paper } else { mixc(pal.edge, pal.ink, 0.45) };
+        g_rrect_alpha(dc, wr, (wr.bottom - wr.top) / 2, bg, 255);
+        c_text(dc, if on { "正文" } else { "标题" }, wr, fg, st.cf_small, 1);
+
         let tr = sr_type_chip_rect(st.c_lo_dc, st);
         let on = !st.sr_types.is_empty();
         let bg = if on { pal.ink } else if st.sr_type_open { mixc(pal.paper, pal.ink, 0.16) } else { mixc(pal.paper, pal.ink, 0.10) };
@@ -38440,6 +38651,7 @@ unsafe fn open_search(st: &mut State) {
     st.sr_anchor = 0;
     st.sr_drag = false;
     st.sr_body_ok = true;
+    st.sr_fwhere = 0;
     st.sr_search_pend = false;
     st.sr_press = None;
     st.sr_row_hover = None;
@@ -38818,9 +39030,26 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 search_present(st);
                 return LRESULT(0);
             }
-            // 胶囊：类型 + 筛选（排序改成点表头了）
+            // 胶囊：标题/正文 + 类型 + 筛选（排序改成点表头了）
             if y >= sr_chips_rect().top && y <= sr_chips_rect().bottom {
                 let dc = HDC(st.c_lo_dc.0);
+                let wr = sr_where_chip_rect(dc, st);
+                if in_rect(wr, x, y) {
+                    st.sr_fwhere = 1 - st.sr_fwhere;
+                    st.sr_fopen = false;
+                    st.sr_fpin = false;
+                    st.sr_fhover = None;
+                    st.sr_type_open = false;
+                    st.sr_tpin = false;
+                    st.sr_type_hover = None;
+                    st.sr_body_ok = st.sr_fwhere == 1;
+                    if st.sr_fwhere == 1 {
+                        let _ = SetTimer(hwnd, TIMER_SR_BODY, 240, None);
+                    }
+                    sr_apply(st);
+                    search_present(st);
+                    return LRESULT(0);
+                }
                 let fr = sr_filter_chip_rect(dc, st);
                 if in_rect(fr, x, y) {
                     // 已经开着（多半是悬停开的）→ 第一下只是「钉住」，再点才关
@@ -39593,7 +39822,14 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     }
                     // 索引变好了（后台装完）→ 若还没出结果，顺手重搜一次
                     // （`sr_hits` 现在只在检索时短暂存在，判空看 `sr_total`）
-                    if st.sr_shown && SR_READY.load(Ordering::Relaxed) && st.sr_total == 0 {
+                    // ⚠️ 只对「有关键词且零命中」生效：空查询 + 筛选条件可能合法地
+                    //    零命中（如「今天」没动过文件），若也走这条就会每 250ms
+                    //    全盘遍历 89 万条。空查询视图的刷新交给 WM_APP_IDXSYNCED。
+                    if st.sr_shown
+                        && SR_READY.load(Ordering::Relaxed)
+                        && st.sr_total == 0
+                        && !st.sr_q.trim().is_empty()
+                    {
                         sr_apply(st);
                         search_present(st);
                     }
