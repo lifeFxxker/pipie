@@ -9,7 +9,7 @@
 
 **English · [简体中文](README.md)**
 
-A cursor-centred radial launcher for Windows. Press a mouse side button and the ring opens at the pointer; hover an app and its windows fan out beside it, with live previews. Clipboard history, sticky notes and a full-disk search ride on the same ring. One file, no runtime, no installer.
+A cursor-centred radial launcher for Windows. Hold the upper side button and the ring opens at the pointer; hover an app and its windows fan out beside it, with live previews. Clipboard history, sticky notes and a full-disk search ride on the same ring. One file, no runtime, no installer.
 
 ## Demo
 
@@ -46,7 +46,8 @@ Measured on Windows 11 (build 26200), i3-12100F (4C/8T), 16 GB RAM, release buil
 - **File preview** — Markdown, Word, PDF and images open on the right side of the results, no external app needed.
 - **A talking centre avatar** — every hint comes out of its speech bubble, and it gets nervous when you drag a tile toward the edge. Click it to dress it up (34 hats, glasses and blush, stackable) or drop in your own image or GIF.
 - **One file, no dependencies** — a 3.6 MB `PiPie.exe`. No .NET, no runtime.
-- **Several ways to summon** — mouse side button by default; middle button, long right-press, or a recorded key combo.
+- **Several ways to summon, separate side buttons** — upper side button by default; middle button and long right-press each have their own toggle and can be enabled together; a custom trigger can record a key combo or the lower side button. The lower side button is left untouched for other apps by default.
+- **Fly-out open animations** — new windows and the clipboard, notes and search cards fly out from the clicked tile and settle into place (Genie / Shatter / Origami / Blinds, or off). Opening a URL switches to its existing browser tab if one is already open, instead of spawning extra windows.
 
 ## Screenshots
 
@@ -79,7 +80,9 @@ python package.py          # -> dist/pipie-v<version>-win64.zip
 
 ## Usage
 
-- **Summon** — hold the mouse side button; the ring opens at the pointer. Release to launch the highlighted app, `Esc` or any other key to cancel.
+- **Summon (upper side button)** — hold it to pop the ring open at the pointer; drag onto an icon or capsule and release to launch, or release in place to dismiss. `Esc` or clicking empty space also cancels.
+- **Summon (middle / right button)** — a short click of the middle button opens the ring and keeps it open for left-click selection (click the middle button again or press `Esc` to close); holding the middle button and dragging onto an icon also launches on release. A long right-press opens the ring for left-click selection. All three are toggled independently under Settings → Interaction → Summon.
+- **Side-button split** — the upper side button (X2) summons PiPie while the lower side button (X1) is passed straight through to browser Back or other apps' hotkeys. To use the lower button for summoning too, record it under Custom.
 - **Pin** — drag a shortcut, `.exe`, folder or file onto an inner-ring tile.
 - **Adopt a window** — drag a window onto the ring to attach it to its app.
 - **Preview** — hover an app to fan out its windows; hover a capsule for a live thumbnail.
