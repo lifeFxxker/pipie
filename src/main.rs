@@ -318,6 +318,7 @@ const WM_APP_TRIGCAP: u32 = WM_APP + 20; // 自定义触发：钩子捕获到输
 const WM_APP_TRIGSIM: u32 = WM_APP + 25; // 仅测试：模拟捕获到键盘组合 Ctrl+W（自定义触发现为键盘-only）
 const WM_APP_TRIGBAD: u32 = WM_APP + 26; // 自定义触发：录制态按了无效键（左/右键），通知 UI 显式反馈
 const WM_APP_DROPSIM: u32 = WM_APP + 27; // 仅测试：塞入 DROP_PT/DROP_PAYLOAD，供 WM_APP_DRAGEVENT 驱动（w=(y<<16)|x，l=载荷种类）
+const WM_APP_MOUSESIM: u32 = WM_APP + 96; // 仅测试：直接以合成 MsLlHook 调 mouse_hook_impl（w=消息号，l=mouseData 高16位键号），不经系统注入
 const WM_APP_WINARM: u32 = WM_APP + 28;  // 仅测试：用给定 hwnd 武装窗口捕获（l = hwnd isize）
 const WM_APP_WINDROP: u32 = WM_APP + 29; // 仅测试：模拟「松手」，按当前光标把捕获落盘
 /// 后台「启动 / 聚焦窗口」做完了 → UI 线程收尾（清 loading、收起菜单）。
@@ -409,6 +410,12 @@ static LB_DOWN: AtomicBool = AtomicBool::new(false);   // 左键当前按着
 static LB_MOVED: AtomicBool = AtomicBool::new(false);  // 已越过拖动阈值
 static DRAG_POSTED: AtomicBool = AtomicBool::new(false); // 队列里只留一条拖动通知（防消息风暴）
 static LB_DOWN_X: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+// 中键触发专用：按下坐标 + 「按下时菜单是否已开」，区分原地轻点（纯开关面板）与拖动甩枪（松手执行），
+// 并保证被吞掉的 DOWN/UP 严格成对（Issue #1：按下 SHOW / 松开 COMMIT 撞圆心秒关的时序竞态）。
+static MID_HANDLED: AtomicBool = AtomicBool::new(false);
+static MID_DOWN_X: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static MID_DOWN_Y: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static MID_WAS_OPEN: AtomicBool = AtomicBool::new(false);
 static LB_DOWN_Y: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 /// 全局左键按下序号（钩子里只做 fetch_add，纯原子）。
 /// 检索卡的「抢回焦点」拿它当判据：卡片打开后如果用户真的点过鼠标（点别的应用），
@@ -10659,7 +10666,14 @@ unsafe fn select_tab_by_title(page_title: &str, tr: &mut Vec<String>) -> Option<
             return None;
         }
     };
-    let cond = ui.CreateTrueCondition().ok()?;
+    // ⚠️ 窄查询只物化 TabItem（原来 CreateTrueCondition 会把整个网页几千个 DOM 无障碍元素
+    //    全物化一遍，单次 FindAll 就要 1~2.5s；窄条件后通常几十毫秒）。
+    let cond = ui
+        .CreatePropertyCondition(
+            windows::Win32::UI::Accessibility::UIA_ControlTypePropertyId,
+            &windows_core::VARIANT::from(UIA_TabItemControlTypeId.0),
+        )
+        .ok()?;
     let mut best: Option<(i32, HWND, IUIAutomationSelectionItemPattern)> = None;
     let mut seen = 0usize;
     // 诊断用：命中的（带分）+ 扫到的一律留几个名字，漏判时日志才有东西可看
@@ -11170,8 +11184,8 @@ fn launch_for_fx(target: &str) -> u32 {
     unsafe {
         let low_t = target.trim().to_ascii_lowercase();
         if fx_is_browser_url(target) {
-            // URL 在 open_fx 下不走「查旧标签页并切换」（1~3s UIA + 直接切已有前台窗口会被误抓收回）：
-            // 用默认浏览器 exe `--new-window <url>` 直接拉起一个**全新的浏览器窗口**，钩子按 want_exe 在 CREATE 即拦截。
+            // 调用方（run_action_async 的 LOAD_KIND_URL 分支）已先查过已开标签且确认未命中，
+            // 这里才用默认浏览器 exe `--new-window <url>` 拉起新窗口，钩子按 want_exe 在 CREATE 即拦截。
             if let Some(bexe) = default_browser_exe() {
                 let bdir = target_dir(&bexe);
                 let args = format!("--new-window \"{}\"", target.trim());
@@ -11286,7 +11300,7 @@ fn start_loading(st: &mut State, ai: usize, ci: usize, kind: u8) {
     set_mood(st, 5); // 忙碌：目光小幅循环往复
     unsafe {
         open_fx_stop(st); // 新一轮启动顶掉可能还在播的设置页预览
-        if st.open_fx == 0 || kind == LOAD_KIND_URL {
+        if st.open_fx == 0 {
             st.open_fx_clean = None;
         } else {
             st.open_fx_src = open_fx_src_pos(st, ai, ci);
@@ -12968,6 +12982,64 @@ extern "system" {
 /// 递增代次即取消所有正在跑的飞出渲染线程；`FX_GEN == my_gen` 时当前线程才有效。
 static FX_GEN: AtomicU64 = AtomicU64::new(1);
 
+/// 浏览器 URL `--new-window` 由**已运行的浏览器进程**代为建窗：
+/// 无视 SW_HIDE、`--window-position` 也不生效（实测只在浏览器进程首启时生效），
+/// 而跨进程同步 SetWindowPos 会被 Chromium 初始化期的消息泵阻塞 ~40ms，
+/// 导致窗口先在桌面可见 ~40ms 才被停走（用户看到的「先正常弹出再收回再播动画」）。
+/// 在启动前铺一张**干净桌面快照盖布**：ULW 不透明、`NOACTIVATE`/鼠标穿透，
+/// 且**不设 TOPMOST**——压在普通浏览器窗口之上、压在我们置顶的轮盘与 loading 之下。
+/// 窗口确认停到 -20000 并抓帧成功、即将投递 WM_APP_OPENFX 时销毁；任何早退都由 Drop 兜底销毁。
+struct FxBirthCover {
+    hwnd: HWND,
+    dc: HDC,
+    bmp: HBITMAP,
+}
+impl Drop for FxBirthCover {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+            let _ = DeleteDC(self.dc);
+            let _ = DeleteObject(HGDIOBJ(self.bmp.0));
+        }
+    }
+}
+unsafe fn fx_birth_cover_make() -> Option<FxBirthCover> {
+    let clean = capture_clean_snap()?;
+    let (bits, dc, bmp) = make_dib(clean.w, clean.h);
+    if bits.is_null() || dc.is_invalid() || bmp.is_invalid() {
+        if !bmp.is_invalid() { let _ = DeleteObject(HGDIOBJ(bmp.0)); }
+        if !dc.is_invalid() { let _ = DeleteDC(dc); }
+        return None;
+    }
+    std::ptr::copy_nonoverlapping(clean.px.as_ptr(), bits, clean.px.len());
+    let hw = fx_create_ulw_window();
+    if hw.is_invalid() {
+        let _ = DeleteDC(dc);
+        let _ = DeleteObject(HGDIOBJ(bmp.0));
+        return None;
+    }
+    if let Ok(mut ig) = fx_ignore_hwnds().lock() {
+        ig.insert(hw.0 as isize);
+    }
+    // 摘掉 TOPMOST：置于普通顶层窗口最顶（HWND_TOP / HWND_NOTOPMOST），轮盘仍在它上方
+    let _ = SetWindowPos(hw, HWND(-2isize as *mut c_void), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    let dst = POINT { x: clean.x0, y: clean.y0 };
+    let src_p = POINT { x: 0, y: 0 };
+    let size = SIZE { cx: clean.w, cy: clean.h };
+    let blend = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: 1 };
+    let ok = UpdateLayeredWindow(hw, HDC(ptr::null_mut()), Some(&dst), Some(&size),
+        dc, Some(&src_p), COLORREF(0), Some(&blend), ULW_ALPHA).is_ok();
+    let _ = SetWindowPos(hw, HWND(ptr::null_mut()), clean.x0, clean.y0, clean.w, clean.h,
+        SWP_NOZORDER | SWP_NOACTIVATE);
+    if !ok {
+        let _ = DestroyWindow(hw);
+        let _ = DeleteDC(dc);
+        let _ = DeleteObject(HGDIOBJ(bmp.0));
+        return None;
+    }
+    Some(FxBirthCover { hwnd: hw, dc, bmp })
+}
+
 unsafe fn fx_create_ulw_window() -> HWND {
     let hinst = HINSTANCE(GetModuleHandleW(None).unwrap_or_default().0);
     let cls: Vec<u16> = wide("RLFly");
@@ -14465,6 +14537,19 @@ fn run_action_async(kind: u8, target: String, hw: isize, relaunch: String, name:
                 None,
                 windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
             );
+            if kind == LOAD_KIND_URL {
+                // 后台线程已 CoInitializeEx：先毫秒~百毫秒级查已开标签（地址栏 URL 窄查 + TabItem 窄查）。
+                // 命中 → switch_to_open_tab 内已 focus_window，这里只通知 UI 收尾 loading/收菜单，绝不新开窗也不飞出。
+                let mut tr = Vec::new();
+                let tu = Instant::now();
+                let hit = switch_to_open_tab(&target, &mut tr);
+                tab_log("fx-url", &target, hit, &tr);
+                if hit {
+                    post(WM_APP_LAUNCHED, 0, 0);
+                    return;
+                }
+                wlog(&format!("fx url miss -> new-window fly ({}ms)", tu.elapsed().as_millis()));
+            }
             let want_fx = fx_mode > 0;
             let want_exe = if want_fx {
                 fx_target_want_exe(&target)
@@ -14812,6 +14897,11 @@ unsafe fn fx_watch_window(target: &str, kind: u8, want_exe: Option<&str>, fg_bef
         }
         timeEndPeriod(1);
     });
+    // URL 飞出：在放行 launch 之前先盖好桌面快照盖布（仅覆盖浏览器窗口，不盖置顶轮盘）
+    let mut birth_cover: Option<FxBirthCover> = if fx_is_browser_url(target) {
+        unsafe { fx_birth_cover_make() }
+    } else { None };
+    fx_log(&format!("birth cover ready={}", birth_cover.is_some() as u8));
     FX_HOOK_READY.store(true, Ordering::Release);
 
     let mut last_poll = 0.0f64;
@@ -14963,6 +15053,7 @@ unsafe fn fx_watch_window(target: &str, kind: u8, want_exe: Option<&str>, fg_bef
                                 src_img: px, sw: w_img, sh: h_img,
                             });
                         }
+                        if let Some(c) = birth_cover.take() { drop(c); }
                         result_ok = true;
                         fx_log(&format!("watch parked capture hit hwnd={:#x} since_click={:.0}ms waited={:.0}ms size={}x{} restore_rc=({},{})-({},{})",
                             hv, (now_s() - loading_t0_from_bits(fx_t0_bits)) * 1000.0,
@@ -15361,16 +15452,25 @@ fn commit(st: &mut State) {
     // 这里先挂上 loading 状态并**保持菜单可见**（宠物切「忙碌」、该段显示跳动的点），
     // 查完由 `WM_APP_LOADED` 收尾。
     if let Some((ai, ci, label, target)) = action.clone() {
-        // open_fx>0 时不走 switch_bg（它查完标签后在 WM_APP_LOADED 里直接 open_target，完全绕过飞出拦截钩子）
-        if st.open_fx == 0 && is_url(&target) && unsafe { !windows_of_class("Chrome_WidgetWin_1", true).is_empty() } {
-            if let Some(cix) = ci {
+        // 开着飞出时也在后台先查已开标签：命中直接切过去（不再 --new-window 多开浏览器窗口）；
+        // 查不到再由 run_action_async 预先装好飞出钩子后走 launch_for_fx（保持零裸奔）。
+        if is_url(&target) && unsafe { !windows_of_class("Chrome_WidgetWin_1", true).is_empty() } {
+            // 内环 URL（ci=None → LOADING_HUB）与外环 chip URL 都必须走复用检查，
+            // 否则内环网址在飞出模式下仍会直接 --new-window 多开窗口。
+            let cix = ci.unwrap_or(LOADING_HUB);
+            if st.open_fx == 0 {
                 // 先让后台线程去查/切标签，再画 loading 帧（同普通条目：别让画帧挡在启动前面）
                 st.loading_url = target.clone();
                 println!("[*] 查询是否已打开 · {label}");
                 switch_bg(target);
                 start_loading(st, ai, cix, LOAD_KIND_URL);
-                return;
+            } else {
+                println!("[*] 飞出前查询是否已打开 · {label}");
+                start_loading(st, ai, cix, LOAD_KIND_URL);
+                run_action_async(LOAD_KIND_URL, target, 0, String::new(), label,
+                    st.open_fx, st.loading_t0.to_bits());
             }
+            return;
         }
     }
 
@@ -20695,7 +20795,10 @@ unsafe fn rhold_step(m: u32) -> Option<LRESULT> {
             let _ = GetCursorPos(&mut p);
             CURSOR_X.store(p.x, Ordering::Relaxed);
             CURSOR_Y.store(p.y, Ordering::Relaxed);
-            post(WM_APP_SHOW, 0, 0);
+            // ⚠️ 必须传 w=1 进锁定态（Issue #3 根因）：右键松开被上面 rhold_step 提前吞掉，走不到
+            //    X2 那种「松手 COMMIT」；不锁定的话左键钩子只认 LOCKED，点图标也发 CANCEL 直接关菜单
+            //    （用户报「点左键功能全失效、界面隐藏」，沙箱实测 hit_app=0 仍 0 启动）。
+            post(WM_APP_SHOW, 1, 0);
             post(WM_APP_DISMISS_FG, 0, 0);
         }
         // ── 为什么长按呼出**不再吞 DOWN / 也不再补发** ──
@@ -20847,6 +20950,20 @@ unsafe extern "system" fn mouse_hook_impl(code: i32, w: WPARAM, l: LPARAM) -> LR
                 // 下侧键 X1（4）不走默认开关，只由自定义触发（OPT_CUSTOM_MOUSE==4）负责
                 _ => false,
             } || OPT_CUSTOM_MOUSE.load(Ordering::Relaxed) == btn);
+        if btn == 3 && fire && (OPT_MIDDLE.load(Ordering::Relaxed) || OPT_CUSTOM_MOUSE.load(Ordering::Relaxed) == 3) {
+            // 中键：按下即锁定呼出（w=1），并成对吞掉 DOWN/UP（不吞 DOWN 会触发浏览器自动滚动圈）。
+            // 松开时按位移决定是保持开着（原地轻点）还是甩枪执行（拖动 ≥6px）。
+            let mut p = POINT::default();
+            let _ = GetCursorPos(&mut p);
+            MID_DOWN_X.store(p.x as isize, Ordering::Relaxed);
+            MID_DOWN_Y.store(p.y as isize, Ordering::Relaxed);
+            MID_WAS_OPEN.store(false, Ordering::Relaxed);
+            MID_HANDLED.store(true, Ordering::Relaxed);
+            CURSOR_X.store(p.x, Ordering::Relaxed);
+            CURSOR_Y.store(p.y, Ordering::Relaxed);
+            post(WM_APP_SHOW, 1, 0);
+            return LRESULT(1);
+        }
         if fire {
             let mut p = POINT::default();
             let _ = GetCursorPos(&mut p);
@@ -20882,7 +20999,48 @@ unsafe extern "system" fn mouse_hook_impl(code: i32, w: WPARAM, l: LPARAM) -> LR
             post(WM_APP_HOVER, 0, 0);
         }
     }
-        WM_MBUTTONUP | WM_XBUTTONUP => {
+        WM_MBUTTONDOWN => {
+            // 菜单开着时中键再按下：若中键触发开着，成对吞掉并记录按下位置；原地松开=收起菜单（干净 toggle）。
+            if !EXEMPT.load(Ordering::Relaxed)
+                && !CAPTURE_TRIGGER.load(Ordering::Relaxed)
+                && (OPT_MIDDLE.load(Ordering::Relaxed) || OPT_CUSTOM_MOUSE.load(Ordering::Relaxed) == 3)
+            {
+                let mut p = POINT::default();
+                let _ = GetCursorPos(&mut p);
+                MID_DOWN_X.store(p.x as isize, Ordering::Relaxed);
+                MID_DOWN_Y.store(p.y as isize, Ordering::Relaxed);
+                MID_WAS_OPEN.store(true, Ordering::Relaxed);
+                MID_HANDLED.store(true, Ordering::Relaxed);
+                return LRESULT(1);
+            }
+        }
+        WM_MBUTTONUP => {
+            if MID_HANDLED.swap(false, Ordering::Relaxed) {
+                let mut p = POINT::default();
+                let _ = GetCursorPos(&mut p);
+                let dx = (p.x - MID_DOWN_X.load(Ordering::Relaxed) as i32) as f32;
+                let dy = (p.y - MID_DOWN_Y.load(Ordering::Relaxed) as i32) as f32;
+                let left_held =
+                    windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x01) as u16 & 0x8000 != 0;
+                if dx * dx + dy * dy >= 36.0 {
+                    // 按住拖动 ≥6px 松手：保留甩枪启动；停在圆心空白上则 COMMIT 负责收起
+                    if left_held || DRAG_ACTIVE.load(Ordering::Relaxed) {
+                        post(WM_APP_DRAGEVENT, 0, 0);
+                    } else {
+                        post(WM_APP_COMMIT, 0, 0);
+                    }
+                } else if MID_WAS_OPEN.load(Ordering::Relaxed) {
+                    post(WM_APP_CANCEL, 0, 0);
+                } else {
+                    // 原地轻点呼出：保持锁定开着。绝不能发 COMMIT —— 光标停在圆心时 COMMIT 会立即 close_menu_now
+                    // （Issue #1：按下 SHOW、松开 COMMIT 把刚开的面板秒关，时序一快用户就觉得「中键失灵」）。
+                    // w=1 走 WM_APP_SHOW 的 MENU_OPEN 分支，幂等补 locked=true 与刷新 last_input，不移窗不闪屏。
+                    post(WM_APP_SHOW, 1, 0);
+                }
+                return LRESULT(1);
+            }
+        }
+        WM_XBUTTONUP => {
             // 松开触发键时左键仍按着 = 用户正拖着东西 → 进入拖放等待态，
             // 菜单保持显示等拖放落环，绝不在这时执行/取消
             let left_held =
@@ -21285,7 +21443,13 @@ unsafe fn stop_hook() {
 /// 钩子没来得及卸载，僵尸壳的钩子仍留在系统输入链上：每个鼠标事件都
 /// 等一个死线程（全系统鼠标卡顿），活钩子递进死钩子也永不返回（触发键
 /// 全灭）。曾把整条输入链毒化到必须重启系统。退出纪律没有商量余地。
-unsafe fn quit_app() -> ! {
+unsafe fn quit_app(reason: &str) -> ! {
+    // 留下退出原因：外部强杀（TerminateProcess / 沙箱回收进程树）不会走到这里、没有这行日志；
+    // 有这行 = 进程主动走退出分支，一眼分清「被谁关掉」还是「自己崩掉」。
+    diag_line(
+        &format!("{}\\radial_log.txt", log_dir()),
+        &format!("QUIT reason={reason} pid={} MENU_OPEN={} LOCKED={}", std::process::id(), MENU_OPEN.load(Ordering::Relaxed) as u8, LOCKED.load(Ordering::Relaxed) as u8),
+    );
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{OpenThread, THREAD_ALL_ACCESS, WaitForSingleObject};
     let h = HOOK_HANDLE.swap(0, Ordering::SeqCst);
@@ -21329,7 +21493,7 @@ unsafe fn restart_app() {
         SW_SHOWNORMAL,
     );
     if r.0 as usize > 32 {
-        quit_app();
+        quit_app("restart-app");
     }
 }
 
@@ -24334,6 +24498,25 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             }
             LRESULT(0)
         }
+        WM_APP_MOUSESIM => {
+            // 仅测试：直接驱动真实 mouse_hook_impl（不经过 SendInput，其他实例收不到）。
+            let mut ms = MsLlHook {
+                pt: POINT::default(),
+                mouse_data: ((l.0 as u32) & 0xffff) << 16,
+                flags: 0,
+                time: 0,
+                dw_extra_info: 0,
+            };
+            let _ = GetCursorPos(&mut ms.pt);
+            let r = unsafe {
+                mouse_hook_impl(
+                    0,
+                    WPARAM(w.0 as usize),
+                    LPARAM(&mut ms as *mut MsLlHook as isize),
+                )
+            };
+            LRESULT(r.0)
+        }
         WM_APP_RHOLDSIM => {
             // 仅测试：驱动右键长按状态机（见常量处的说明）。
             let ev = match w.0 {
@@ -24366,13 +24549,35 @@ WM_APP_DISMISS_FG => {
             // 窗口消息走的是应用自己的消息队列，安全、异步、失败也无害。
             //
             // 也**不要**在钩子回调里做 —— 那里只许原子操作 + PostMessage。
-            let fg = FG_HWND.load(Ordering::Relaxed);
-            if fg != 0 {
-                let h = HWND(fg as *mut c_void);
-                unsafe {
-                    let _ = PostMessageW(h, WM_KEYDOWN, WPARAM(0x1B), LPARAM(0));
-                    let _ = PostMessageW(h, WM_KEYUP, WPARAM(0x1B), LPARAM(0));
+            // Esc 必须投给真正的右键弹出菜单窗口（类名 `#32768`，它自己跑模态循环，
+            // 投给前台主窗口根本关不掉它）；找不到 `#32768` 时再兜底投给前台窗口。
+            let mut hit_popup = false;
+            unsafe {
+                for pm in windows_of_class("#32768", true) {
+                    hit_popup = true;
+                    let _ = PostMessageW(pm, WM_KEYDOWN, WPARAM(0x1B), LPARAM(0));
+                    let _ = PostMessageW(pm, WM_KEYUP, WPARAM(0x1B), LPARAM(0));
                 }
+            }
+            if !hit_popup {
+                let fg = FG_HWND.load(Ordering::Relaxed);
+                if fg != 0 {
+                    let h = HWND(fg as *mut c_void);
+                    unsafe {
+                        let _ = PostMessageW(h, WM_KEYDOWN, WPARAM(0x1B), LPARAM(0));
+                        let _ = PostMessageW(h, WM_KEYUP, WPARAM(0x1B), LPARAM(0));
+                    }
+                }
+            }
+            if w.0 == 0 {
+                // 应用处理放行的右键 UP 可能略晚于我们的 UI 队列：120ms 后补查一次迟到的 #32768
+                let mh = hwnd.0 as isize;
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                    unsafe {
+                        let _ = PostMessageW(HWND(mh as *mut c_void), WM_APP_DISMISS_FG, WPARAM(1), LPARAM(0));
+                    }
+                });
             }
             LRESULT(0)
         }
@@ -24492,12 +24697,13 @@ WM_APP_DISMISS_FG => {
             }
             // 回报**显示位置**（含滚动偏移与淡出内沉），并且淡到看不见的格子返回 0 ——
             // 测试据此判断「这一格不在当前页上」，别去点一个隐形的图标。
-            let s = slot_of(st, i);
+            let s = display_slot_of_app(st, i);
             let a = slot_appear(s, n);
             if a < 0.5 {
                 return LRESULT(0);
             }
             let (r, _icon) = ring_layout(n);
+            // polar() 内部已含画布中心偏移 cc()（与 update_hover 的 fx/fy 完全同源），不要再加 cc()
             let (dx, dy) = polar(r - scroll_sink() * (1.0 - a), slot_angle(s, n));
             let sx = (st.win_x + dx as i32).clamp(0, 65535);
             let sy = (st.win_y + dy as i32).clamp(0, 65535);
@@ -24728,7 +24934,7 @@ WM_APP_DISMISS_FG => {
                         save_settings(st);
                         println!("[*] 常驻模式：{}", if st.persistent { "开" } else { "关" });
                     }
-                    MENU_QUIT => unsafe { quit_app() },
+                    MENU_QUIT => unsafe { quit_app("tray-menu") },
                     _ => {}
                 }
             }
@@ -24739,7 +24945,7 @@ WM_APP_DISMISS_FG => {
             remove_tray_icon(hwnd);
             let _ = RemoveClipboardFormatListener(hwnd);
             let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE);
-            unsafe { quit_app() };
+            unsafe { quit_app("wm-destroy-or-close") };
         }
         _ => DefWindowProcW(hwnd, msg, w, l),
     }

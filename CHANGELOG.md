@@ -3,6 +3,20 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 每个版本的完整发布说明见 [Releases](https://github.com/lifeFxxker/pipie/releases)；1.0 系列的细碎迭代按系列归并。
 
+## [1.4.8] - 2027-01-01
+
+### 修复
+
+- **右键长按呼出后左键失效（Issue #3）**：`rhold_step` 长按触发改为 `WM_APP_SHOW(w=1)` 进入锁定态（右键 UP 在 `rhold_step` 被提前吞掉，不会走 X2 的 `WM_APP_COMMIT`；旧逻辑 `w=0` 非锁定导致左键只发 `WM_APP_CANCEL` 直接收菜单）。`WM_APP_DISMISS_FG` 改为向可见的 `#32768` 右键弹出菜单窗口投递 Esc（找不到才兜底前台窗口），120ms 后仅补查一次迟到的 `#32768`。
+- **中键呼出按下即开、松手秒关（Issue #1）**：消除「DOWN 发 `SHOW(0)`、UP 撞圆心发 `COMMIT` 秒关」竞态。中键 DOWN 成对吞掉并记录按下点；原地轻点（位移 < 6px）呼出后保持锁定开着，菜单已开时原地再按中键发 `CANCEL` 收起；按住拖动 ≥ 6px 松手才走 `COMMIT` 甩枪执行。仅作用于中键，上侧键 X2 甩枪逻辑保持不变。
+- **飞出模式下内环网址直接多开窗口**：`commit` 的 URL 复用分支原先要求 `ci`（外环 chip 下标）非空，内环 URL 被跳过。现在内环以 `LOADING_HUB` 统一走已开网址检查。
+
+### 优化
+
+- **开启飞出时 URL 先复用已开标签**：`open_fx > 0` 时在 `run_action_async` 后台 STA 线程先跑 `switch_to_open_tab`（地址栏 URL 窄查 + `select_tab_by_title` 改为 `ControlType == TabItem` 属性窄查，替代全树 `CreateTrueCondition`），命中直接切标签置前并发 `WM_APP_LAUNCHED` 收尾，不多开浏览器窗口；未命中才 `launch_for_fx` 走 `--new-window` 飞出。
+- **URL 新窗飞出加「出生盖布」**：运行中 Chromium 浏览器的 `--new-window` 无视 `SW_HIDE` 和 `--window-position`，且初始化期阻塞跨进程同步 `SetWindowPos` 约 40ms，纯钩子停靠前仍会闪窗。`fx_watch_window` 在放行启动前先铺一张不带 `CAPTUREBLT` 的干净桌面快照 ULW 盖布（非 `TOPMOST`，位于普通浏览器窗口之上、置顶轮盘与 loading 之下），窗口停到 `-20000` 且抓帧成功即将投递 `WM_APP_OPENFX` 前销毁，`Drop` 兜底所有早退路径。
+- **退出可追溯**：`quit_app(reason)` 退出前写入 `QUIT reason=<restart-app|tray-menu|wm-destroy-or-close>` 到 `radial_log.txt`。
+
 ## [1.4.7] - 2027-01-01
 
 ### 新增
