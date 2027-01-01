@@ -3,6 +3,21 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 每个版本的完整发布说明见 [Releases](https://github.com/lifeFxxker/pipie/releases)；1.0 系列的细碎迭代按系列归并。
 
+## [1.4.7] - 2027-01-01
+
+### 新增
+
+- **窗口「飞出打开」动效（设置 → 外观 → 打开动效）**：`关闭 / 神灯 / 破屏 / 折纸 / 百叶` 五档可选（`open_fx`，默认 `1` 神灯），带「预览效果」按钮与 `fx-dump` 离屏关键帧导出工具。
+  - **零裸奔停靠链路**：先装 WinEvent 钩子（CREATE / SHOW / LOCATIONCHANGE，`WINEVENT_SKIPOWNPROCESS`）再启动目标；目标窗口一创建即**同步 `SetWindowPos` 停靠到屏幕外 `(-20000, ...)`**（不用 `SWP_ASYNCWINDOWPOS`，也不用对 Chromium 无效的 `LWA_ALPHA`），抓够非空白 `PrintWindow` 帧（独立抓帧线程 + 1ms 轮询快停 + watch PID 扫描三路兜底）后播 ULW 飞出动画，末帧精确落点后再恢复真窗并聚焦。非 `.exe` 目标走宿主匹配（URL → 默认浏览器 `--new-window`，文件夹 → `CreateProcess explorer.exe`），落点坐标收回主屏工作区。
+  - **自绘软件光栅**：神灯按行带多线程拉伸采样；破屏用四边形投影；折纸与百叶共用「逐行多边形求交 + 行列式解析 UV + 4 线程行带画家算法」子区域四边形光栅器（折页浅灰压痕纸背 / 百叶浅灰白纸背小菱形印均为程序化生成，无贴图开销）。实测单帧软件渲染约 2ms，真机飞出 114–125fps。
+  - **内置卡片同链路飞出**：剪贴板 / 便签 / 检索从图标位置飞出落回原卡片位置，落点刷新 `fg0` 防失焦看门狗误关并移交键盘焦点。
+  - **启动反馈配套**：`open_fx > 0` 时 loading 图标改为按压回弹 + 外圈轨道弧线（替代淡化 + 跳动三点）。
+
+### 优化
+
+- URL / 文件夹在 `open_fx > 0` 时绕过 `switch_bg` 旧标签页慢扫描（1~3s UIA）和后台路径，统一交给 `launch_for_fx` 直接起新窗口飞出。
+- 已最小化的已存在窗口不再走「还原 → 停靠 → 飞回」，直接还原置前。
+
 ## [1.4.6] - 2026-12-26
 
 ### 新增

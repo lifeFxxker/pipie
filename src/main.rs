@@ -323,6 +323,14 @@ const WM_APP_WINDROP: u32 = WM_APP + 29; // 仅测试：模拟「松手」，按
 /// 后台「启动 / 聚焦窗口」做完了 → UI 线程收尾（清 loading、收起菜单）。
 /// 与 `WM_APP_LOADED`（网址查询那条路）分开：那条还要切标签，这条只管收尾。
 const WM_APP_LAUNCHED: u32 = WM_APP + 30;
+/// 打开动效：后台找到刚出现的应用窗口，UI 线程抓帧并播放飞出动画。
+/// w = 目标 HWND，l = 本次 loading_t0 的 to_bits（过期/取消后的迟到消息直接丢弃）。
+const WM_APP_OPENFX: u32 = WM_APP + 93;
+/// 飞出动画把真窗（含内置卡片）恢复回桌面后，通知 UI 线程刷新焦点宽限时间戳
+const WM_APP_CARD_FX_LAND: u32 = WM_APP + 95;
+/// 内置卡片打开时临时置位：open_clip/open_note/open_search 改在屏幕外 -20000 点亮并渲染首帧，
+/// 绝不让卡片先在桌面闪一下再收回；由 `start_card_fx_from_open` 紧接着从图标位置飞出接管。
+static CARD_FX_OFFSCREEN: AtomicBool = AtomicBool::new(false);
 
 /// 在线升级：后台查版本完成（结果放在 `UPDATE_RESULT`，UI 线程取走后刷新关于页）。
 const WM_APP_UPDATE_DONE: u32 = WM_APP + 31;
@@ -828,6 +836,9 @@ const TIMER_CLICK: usize = 2;
 /// 表现正是用户 2026-10-11 报的「黑名单里能开一次轮盘、之后切到哪都打不开」。
 /// 这个定时器在 MAIN_HWND 上只设一次、永不杀，保证 EXEMPT 始终跟前台同步。
 const TIMER_EXEMPT: usize = 3;
+/// 窗口打开飞出动效的 16ms 帧定时器（独立于 `TIMER_FRAME`：轮盘淡出收掉后会 Kill `TIMER_FRAME`，
+/// 飞出动画还要继续播 ~560ms，不能跟着停）。
+const TIMER_OPENFX: usize = 17;
 
 static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 fn now_s() -> f64 {
@@ -1328,6 +1339,12 @@ struct State {
     loading_kind: u8,
     /// 上面那次查询对应的网址（查完要拿它决定「切过去」还是「照常打开」）
     loading_url: String,
+    /// 窗口打开动效：0=关闭 / 1=神灯 / 2=破屏 / 3=折纸 / 4=百叶
+    open_fx: u8,
+    /// 本次启动被点图标/胶囊中心的屏幕坐标（飞出起点）
+    open_fx_src: (f32, f32),
+    /// 点击瞬间抓的无轮盘桌面快照（SRCCOPY 不带 CAPTUREBLT）：飞出时盖住目标矩形里的真窗口
+    open_fx_clean: Option<FxClean>,
     // ── 例外名单（黑白名单，二选一生效）──
     // ⚠️ 只会**有一张**生效：`exc_mode` 决定当前是黑名单还是白名单；
     //    选边方式 = 直接点击对应卡片的标题（卡片头），不是独立的切换器。
@@ -1935,6 +1952,9 @@ impl State {
             loading_t0: 0.0,
             loading_kind: 0,
             loading_url: String::new(),
+            open_fx: 1,
+            open_fx_src: (0.0, 0.0),
+            open_fx_clean: None,
             exc_mode: 0,
             exc: Vec::new(),
             exc_w: Vec::new(),
@@ -5716,7 +5736,12 @@ unsafe fn draw_scene(st: &mut State, buf: &mut [u8]) {
                 (tx, ty)
             }
         };
-        let scale = (0.30 + 0.70 * ap) * (1.0 + 0.10 * hot_k) * (1.0 - sink / icon_draw * 0.55);
+        let fx_ps = if st.loading == Some((i, LOADING_HUB)) && st.open_fx > 0 {
+            fx_press_scale((now - st.loading_t0) as f32 * 1000.0)
+        } else {
+            1.0
+        };
+        let scale = (0.30 + 0.70 * ap) * (1.0 + 0.10 * hot_k) * (1.0 - sink / icon_draw * 0.55) * fx_ps;
 
         // 每格一块**统一的圆角方形底板** —— 「整齐」的来源就在这里：
         // 无论图标自带什么轮廓（圆形标 / 白纸 / 全出血方块），最后都收敛成同一个圆角方块。
@@ -5757,7 +5782,9 @@ unsafe fn draw_scene(st: &mut State, buf: &mut [u8]) {
         // 「点了、正在起」→ 图标淡下去、中心三个跳动的点。
         // ⚠️ `LOADING_HUB` 这个哨兵与 `commit_chip == usize::MAX`（内环提交）是同一套约定。
         let hub_loading = st.loading == Some((i, LOADING_HUB));
-        let icon_a = if hub_loading { am * 0.42 } else { am };
+        let icon_a = if hub_loading {
+            if st.open_fx > 0 { am * 0.92 } else { am * 0.42 }
+        } else { am };
         if st.apps[i].target == "@act:start" {
             // 开始菜单：四格方块（和 Windows 开始按钮一个意思，但用我们的墨色画，
             // 不描微软的品牌色）
@@ -5860,7 +5887,13 @@ unsafe fn draw_scene(st: &mut State, buf: &mut [u8]) {
             }
         }
         if hub_loading {
-            draw_wait_dots(buf, cx, cy, icon_draw * 0.5, pal.ink, pal.paper, am.max(0.85));
+            if st.open_fx > 0 {
+                let tms = (now - st.loading_t0) as f32 * 1000.0;
+                draw_orbit_arc(buf, canvas(), canvas(), cx, cy, icon_draw * 0.82, tms, 1.2 * k(),
+                    pal.ink, am, false);
+            } else {
+                draw_wait_dots(buf, cx, cy, icon_draw * 0.5, pal.ink, pal.paper, am.max(0.85));
+            }
         }
 
         if st.commit_pulse > 0.0 && st.commit_app == i && st.commit_chip == usize::MAX {
@@ -9763,6 +9796,38 @@ fn exe_name_of(path: &str) -> Option<String> {
     }
 }
 
+/// 目标是 Explorer 文件夹视图（`shell:...` 虚拟目录、普通目录路径、或解析到目录的快捷方式）。
+fn fx_is_folder_target(target: &str) -> bool {
+    let t = target.trim();
+    let low = t.to_ascii_lowercase();
+    if low.starts_with("shell:") || std::path::Path::new(t).is_dir() {
+        return true;
+    }
+    if low.ends_with(".lnk") {
+        if let Some(info) = unsafe { resolve_lnk_info(t) } {
+            if std::path::Path::new(info.exe.trim()).is_dir() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn fx_is_browser_url(target: &str) -> bool {
+    is_url(target) || target.trim().to_ascii_lowercase().starts_with("about:")
+}
+
+/// 给飞出 watch/钩子用的精确宿主进程名（小写 `.exe`）：文件夹→explorer.exe，URL→默认浏览器 exe。
+fn fx_target_want_exe(target: &str) -> Option<String> {
+    if fx_is_browser_url(target) {
+        return unsafe { default_browser_exe() }.and_then(|p| exe_name_of(&p));
+    }
+    if fx_is_folder_target(target) {
+        return Some("explorer.exe".to_string());
+    }
+    unsafe { resolve_target_exe(target) }.or_else(|| Some(target.to_string())).and_then(|s| exe_name_of(&s))
+}
+
 struct WinSearch<'a> {
     want: &'a str,  // 小写
     bare: bool,     // want 不含路径分隔符 → 只比文件名
@@ -10925,6 +10990,12 @@ unsafe fn update_exempt(st: &State) {
 /// 失败返回 Win32 错误码 —— 调用方必须退回 ShellExecute（提权 740、UWP 别名、App Paths 等只能走 shell）。
 /// `show_cmd` 对应 STARTUPINFO.wShowWindow（快捷方式可指定最小化等；1=SW_SHOWNORMAL）。
 unsafe fn spawn_exe_direct(exe: &str, args: &str, workdir: &str, show_cmd: u32) -> Result<(), u32> {
+    spawn_exe_direct_pid(exe, args, workdir, show_cmd, false).map(|_| ())
+}
+
+/// `hide=true` 时用 `STARTUPINFO.wShowWindow = SW_HIDE` 启动：尊重 nCmdShow 的应用主窗口生而隐藏，
+/// 完全不会在桌面闪一下，由打开动效 watch 线程停到屏幕外后再点亮。返回新进程 PID。
+unsafe fn spawn_exe_direct_pid(exe: &str, args: &str, workdir: &str, show_cmd: u32, hide: bool) -> Result<u32, u32> {
     use windows::Win32::System::Threading::{
         CreateProcessW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTF_USESHOWWINDOW,
         STARTUPINFOW,
@@ -10941,7 +11012,10 @@ unsafe fn spawn_exe_direct(exe: &str, args: &str, workdir: &str, show_cmd: u32) 
     let cwd_w = wide(workdir);
     let mut si = STARTUPINFOW::default();
     si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-    if (1..=11).contains(&show_cmd) {
+    if hide {
+        si.dwFlags |= STARTF_USESHOWWINDOW;
+        si.wShowWindow = 0; // SW_HIDE
+    } else if (1..=11).contains(&show_cmd) {
         si.dwFlags |= STARTF_USESHOWWINDOW;
         si.wShowWindow = show_cmd as u16;
     }
@@ -10959,9 +11033,14 @@ unsafe fn spawn_exe_direct(exe: &str, args: &str, workdir: &str, show_cmd: u32) 
         &mut pi,
     ) {
         Ok(_) => {
+            let pid = pi.dwProcessId;
             let _ = CloseHandle(pi.hProcess);
             let _ = CloseHandle(pi.hThread);
-            Ok(())
+            if hide {
+                // 立即发布目标 PID：watch 线程/钩子可在子进程建窗的第一时间按 PID 精准截停
+                FX_TARGET_PID.store(pid, Ordering::Release);
+            }
+            Ok(pid)
         }
         Err(e) => Err(e.code().0 as u32),
     }
@@ -11084,6 +11163,79 @@ fn launch(target: &str) {
     open_target(target);
 }
 
+/// 打开动效专用启动：直接 CreateProcess 路径（.exe / 非 runas .lnk）一律 `SW_HIDE` 启动，
+/// 窗口在隐藏态被移到屏幕外、在屏幕外亮窗抓帧，杜绝「先在桌面弹出 → 收回 → 再动画飞出」。
+/// 返回直接 spawn 的子进程 PID（用于 watch 精准按 PID 接管）；走聚焦/ShellExecute 时返回 0。
+fn launch_for_fx(target: &str) -> u32 {
+    unsafe {
+        let low_t = target.trim().to_ascii_lowercase();
+        if fx_is_browser_url(target) {
+            // URL 在 open_fx 下不走「查旧标签页并切换」（1~3s UIA + 直接切已有前台窗口会被误抓收回）：
+            // 用默认浏览器 exe `--new-window <url>` 直接拉起一个**全新的浏览器窗口**，钩子按 want_exe 在 CREATE 即拦截。
+            if let Some(bexe) = default_browser_exe() {
+                let bdir = target_dir(&bexe);
+                let args = format!("--new-window \"{}\"", target.trim());
+                match spawn_exe_direct_pid(&bexe, &args, &bdir, 1, true) {
+                    Ok(pid) => return pid,
+                    Err(code) => diag_line(&format!("{}\radial_log.txt", log_dir()),
+                        &format!("FX LAUNCH browser exe hide err={code} → shell · {target}")),
+                }
+            }
+            open_target(target);
+            return 0;
+        }
+        if fx_is_folder_target(target) {
+            // ⚠️ 不要走 ShellExecute 开 shell: 文件夹：在非 UI 后台 STA 线程（无消息泵、随后 join watch）
+            // 调 ShellExecute 会卡在 Explorer 跨进程 COM/DDE 交接，窗口拖到好几秒后才冒出来（实测复现 NO_ANIM）。
+            // 直接 CreateProcess explorer.exe "<target>"：窗口创建即被 CREATE 钩子/want_exe 拦截停到屏幕外。
+            let ex = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string()) + r"\explorer.exe";
+            let args = format!("\"{}\"", target.trim());
+            match spawn_exe_direct_pid(&ex, &args, "", 1, true) {
+                Ok(pid) => return pid,
+                Err(code) => diag_line(&format!("{}\radial_log.txt", log_dir()),
+                    &format!("FX LAUNCH explorer folder err={code} → shell · {target}")),
+            }
+            open_target(target);
+            return 0;
+        }
+        if target.starts_with("@act:") || low_t.starts_with("shell:") {
+            launch(target);
+            return 0;
+        }
+        if let Some(exe) = resolve_target_exe(target) {
+            if let Some(hw) = find_window_of_exe(&exe) {
+                if focus_verified(hw) {
+                    println!("[*] fx: 聚焦已开窗口 · {target}");
+                    return 0;
+                }
+            }
+        }
+        let low = target.trim().to_ascii_lowercase();
+        if low.ends_with(".exe") && std::path::Path::new(target.trim()).is_file() {
+            match spawn_exe_direct_pid(target.trim(), "", &target_dir(target), 1, true) {
+                Ok(pid) => return pid,
+                Err(code) => diag_line(&format!("{}\radial_log.txt", log_dir()),
+                    &format!("FX LAUNCH direct exe hide err={code} → shell · {target}")),
+            }
+        }
+        if low.ends_with(".lnk") {
+            if let Some(info) = resolve_lnk_info(target) {
+                let il = info.exe.to_ascii_lowercase();
+                if il.ends_with(".exe") && !info.runas && info.show_cmd != 3
+                    && std::path::Path::new(&info.exe).is_file()
+                {
+                    let wd = if info.workdir.trim().is_empty() { target_dir(&info.exe) } else { info.workdir.clone() };
+                    if let Ok(pid) = spawn_exe_direct_pid(&info.exe, &info.args, &wd, info.show_cmd, true) {
+                        return pid;
+                    }
+                }
+            }
+        }
+        open_target(target);
+        0
+    }
+}
+
 /// 「发送」胶囊：把拖放的载荷用指定应用打开（文件/文件夹/网址作为参数传给 exe）。
 /// 返回是否成功调用 ShellExecute（>32）。
 unsafe fn send_to_app(exe: &str, items: &[DropItem]) -> bool {
@@ -11127,16 +11279,52 @@ unsafe fn send_to_app(exe: &str, items: &[DropItem]) -> bool {
 /// loading 只是躺在内存里 —— 环停在旧帧上，用户什么动画都看不到
 /// （当年网址 loading 第一版就是这么白做的）。
 fn start_loading(st: &mut State, ai: usize, ci: usize, kind: u8) {
+    let was_idle = st.loading.is_none();
     st.loading = Some((ai, ci));
     st.loading_t0 = now_s();
     st.loading_kind = kind;
     set_mood(st, 5); // 忙碌：目光小幅循环往复
     unsafe {
+        open_fx_stop(st); // 新一轮启动顶掉可能还在播的设置页预览
+        if st.open_fx == 0 || kind == LOAD_KIND_URL {
+            st.open_fx_clean = None;
+        } else {
+            st.open_fx_src = open_fx_src_pos(st, ai, ci);
+            // 不再在点击瞬间抓 8MB 干净桌面快照（省掉点击时 UI 线程 ~20ms 卡顿与旧快照层伪影）：
+            // 真窗口出现即被停靠到屏幕外，动画背景就是实时桌面。
+            st.open_fx_clean = None;
+        }
+        let _ = was_idle;
         let mh = MAIN_HWND.load(Ordering::Relaxed);
         if mh != 0 {
             let _ = SetTimer(HWND(mh as *mut c_void), TIMER_FRAME, 16, None);
         }
         frame(st, 255);
+    }
+}
+
+/// 被点图标/胶囊中心的屏幕坐标（飞出起点与轨道墨弧中心）。
+fn open_fx_src_pos(st: &State, ai: usize, ci: usize) -> (f32, f32) {
+    let wx = st.win_x as f32;
+    let wy = st.win_y as f32;
+    if ci == LOADING_HUB {
+        let n = eff_apps(st).max(1);
+        let (r_icon, _) = ring_layout(n);
+        let (lx, ly) = polar(r_icon, slot_angle(slot_of(st, ai), n));
+        (wx + lx, wy + ly)
+    } else if ai < st.apps.len() && ci < st.apps[ai].items.len() {
+        let (segs, _, _) = chip_layout(st, ai);
+        if let Some((a1, a2)) = segs.get(ci).copied() {
+            if a1.is_finite() {
+                let n = st.apps.len().max(1);
+                let (rin, rout) = ring_radii(n);
+                let (lx, ly) = polar((rin + rout) * 0.5, (a1 + a2) * 0.5);
+                return (wx + lx, wy + ly);
+            }
+        }
+        (wx + cc(), wy + cc())
+    } else {
+        (wx + cc(), wy + cc())
     }
 }
 
@@ -11153,8 +11341,3028 @@ fn finish_loading(st: &mut State) {
 /// 用于「延迟单击」被取消（第二击改名 / 菜单收起）—— 那时菜单该留着，
 /// 只有那个"我以为你要开"的三点动画该消失。
 fn cancel_loading(st: &mut State) {
+    FX_HOOK_ARM.store(false, Ordering::Release);
     if st.loading.take().is_some() {
         set_mood(st, 0);
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════
+// 窗口打开动效（open_fx）：04 轨道墨弧等待 + 神灯 / 破屏 / 折纸 / 百叶飞出
+//
+// 为什么不用跨进程 DWMWA_CLOAK 隐藏真窗口：实测系统返回 E_ACCESSDENIED（0x80070005）。
+// 这里改用「干净底图覆盖」：
+//   ① start_loading 时用不带 CAPTUREBLT 的 BitBlt 抓一张桌面快照（分层轮盘天然不在里面）；
+//   ② 新窗口出现后 PrintWindow（失败退屏幕 BitBlt）抓一帧窗口画面，真窗口全程不动；
+//   ③ 全屏鼠标穿透、NOACTIVATE 的 ULW 分层窗里：目标矩形内先铺干净底图（盖住底下的真窗口），
+//      上面画飞行窗口/粒子/玻璃膜；结束销毁覆盖直接露出已就位且内容一致的真窗口。
+// ════════════════════════════════════════════════════════════════════
+
+struct FxClean {
+    x0: i32,
+    y0: i32,
+    w: i32,
+    h: i32,
+    px: Vec<u8>,
+    t0: f64,
+}
+
+struct FxRun {
+    mode: u8,
+    hwnd: HWND,
+    preview: bool,
+    src_x: f32,
+    src_y: f32,
+    rc: RECT,
+    /// 窗口外框原始矩形（GetWindowRect），恢复 `SetWindowPos` 用它才能一分不差地回原位；
+    /// `rc` 是视觉外框（DWM extended bounds）用于抓图和飞行动画。
+    win_rc: RECT,
+    bbox: RECT,
+    w: i32,
+    h: i32,
+    dib_dc: HDC,
+    dib_bmp: HBITMAP,
+    dib_bits: *mut u8,
+    src_img: Vec<u8>,
+    sw: i32,
+    sh: i32,
+    clean: Option<FxClean>,
+    prev_dirty: Option<(i32, i32, i32, i32)>,
+    dump_next: usize,
+    t0: f64,
+}
+
+impl Drop for FxRun {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.dib_bmp.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(self.dib_bmp.0));
+            }
+            if !self.dib_dc.is_invalid() {
+                let _ = DeleteDC(self.dib_dc);
+            }
+        }
+    }
+}
+
+static OPENFX_ULW: AtomicIsize = AtomicIsize::new(0);
+
+fn fx_seg(t: f32, a: f32, b: f32) -> f32 {
+    ((t - a) / (b - a).max(1e-6)).clamp(0.0, 1.0)
+}
+fn fx_ease_cubic(t: f32) -> f32 {
+    1.0 - (1.0 - t).powi(3)
+}
+fn fx_ease_quart(t: f32) -> f32 {
+    1.0 - (1.0 - t).powi(4)
+}
+fn fx_ease_back(t: f32, s: f32) -> f32 {
+    let c3 = s + 1.0;
+    1.0 + c3 * (t - 1.0).powi(3) + s * (t - 1.0).powi(2)
+}
+fn fx_ease_sine(t: f32) -> f32 {
+    -( (std::f32::consts::PI * t).cos() - 1.0 ) * 0.5
+}
+fn fx_ease_inout_cubic(t: f32) -> f32 {
+    if t < 0.5 { 4.0 * t * t * t } else { 1.0 - (-2.0 * t + 2.0).powi(3) * 0.5 }
+}
+
+/// 04 按压回弹倍率（与设计稿 `pressScaleAt` 一致）。
+fn fx_press_scale(t_ms: f32) -> f32 {
+    if t_ms < 0.0 {
+        1.0
+    } else if t_ms < 85.0 {
+        lerp(1.0, 0.86, fx_ease_cubic(t_ms / 85.0))
+    } else if t_ms < 210.0 {
+        lerp(0.86, 1.06, fx_ease_back((t_ms - 85.0) / 125.0, 2.2))
+    } else {
+        lerp(1.06, 1.0, fx_seg(t_ms, 210.0, 280.0))
+    }
+}
+
+/// 预乘 alpha 的 source-over：buf 全程预乘（与 GDI AlphaBlend 输出一致），无浮点除法纯整数运算。
+#[inline(always)]
+unsafe fn fx_blend_at(buf: &mut [u8], idx: usize, r: u8, g: u8, b: u8, a: f32) {
+    if a <= 0.003 {
+        return;
+    }
+    let sa = (a.min(1.0) * 255.0 + 0.5) as u32;
+    if sa >= 252 {
+        *buf.get_unchecked_mut(idx) = b;
+        *buf.get_unchecked_mut(idx + 1) = g;
+        *buf.get_unchecked_mut(idx + 2) = r;
+        *buf.get_unchecked_mut(idx + 3) = 255;
+        return;
+    }
+    let inv = 255 - sa;
+    let cb = *buf.get_unchecked(idx + 2) as u32;
+    let cg = *buf.get_unchecked(idx + 1) as u32;
+    let cb_b = *buf.get_unchecked(idx) as u32;
+    let ca = *buf.get_unchecked(idx + 3) as u32;
+    // 常量 /255 由编译器转成乘法右移（mul-shift），无 div 指令
+    *buf.get_unchecked_mut(idx) = ((b as u32 * sa + cb_b * inv + 127) / 255) as u8;
+    *buf.get_unchecked_mut(idx + 1) = ((g as u32 * sa + cg * inv + 127) / 255) as u8;
+    *buf.get_unchecked_mut(idx + 2) = ((r as u32 * sa + cb * inv + 127) / 255) as u8;
+    *buf.get_unchecked_mut(idx + 3) = (sa + (ca * inv + 127) / 255) as u8;
+}
+
+#[inline(always)]
+unsafe fn fx_blend(buf: &mut [u8], w: i32, h: i32, x: i32, y: i32, r: u8, g: u8, b: u8, a: f32) {
+    if x >= 0 && y >= 0 && x < w && y < h {
+        fx_blend_at(buf, (y as usize * w as usize + x as usize) * 4, r, g, b, a);
+    }
+}
+
+#[inline]
+fn sd_round_box(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, rad: f32) -> f32 {
+    let r = rad.min(hw).min(hh).max(0.0);
+    let qx = (px - cx).abs() - (hw - r);
+    let qy = (py - cy).abs() - (hh - r);
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+}
+
+/// 圆角外角部的覆盖率（非角部区域直接 1，不触发 SDF 计算，留给 E/F 防黑角用）。
+#[inline(always)]
+fn fx_corner_cov(lx: f32, ly: f32, w: f32, h: f32, rad: f32) -> f32 {
+    let m = rad + 2.0;
+    if lx < m || lx > w - m {
+        if ly < m || ly > h - m {
+            return (0.5 - sd_round_box(lx, ly, w * 0.5, h * 0.5, w * 0.5, h * 0.5, rad)).clamp(0.0, 1.0);
+        }
+    }
+    1.0
+}
+
+/// 圆角矩形实心填充（非预乘缓冲，alpha 为整体不透明度）。
+unsafe fn fx_rr_solid(buf: &mut [u8], w: i32, h: i32, x: f32, y: f32, rw: f32, rh: f32,
+                      rad: f32, col: (u8, u8, u8), alpha: f32) {
+    if rw <= 0.0 || rh <= 0.0 || alpha <= 0.003 {
+        return;
+    }
+    let cx = x + rw * 0.5;
+    let cy = y + rh * 0.5;
+    let x0 = (x - 1.0).floor().max(0.0) as i32;
+    let y0 = (y - 1.0).floor().max(0.0) as i32;
+    let x1 = (x + rw + 1.0).ceil().min(w as f32 - 1.0) as i32;
+    let y1 = (y + rh + 1.0).ceil().min(h as f32 - 1.0) as i32;
+    for py in y0..=y1 {
+        for px in x0..=x1 {
+            let d = sd_round_box(px as f32 + 0.5, py as f32 + 0.5, cx, cy, rw * 0.5, rh * 0.5, rad);
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov > 0.003 {
+                fx_blend_at(buf, (py as usize * w as usize + px as usize) * 4, col.0, col.1, col.2, cov * alpha);
+            }
+        }
+    }
+}
+
+/// 圆角矩形居中描边（等价 canvas ctx.stroke 的近似）。
+unsafe fn fx_stroke_rr(buf: &mut [u8], w: i32, h: i32, x: f32, y: f32, rw: f32, rh: f32,
+                       rad: f32, thick: f32, col: (u8, u8, u8), alpha: f32) {
+    if rw <= 1.0 || rh <= 1.0 || alpha <= 0.003 || thick <= 0.0 {
+        return;
+    }
+    let cx = x + rw * 0.5;
+    let cy = y + rh * 0.5;
+    let hw = thick * 0.5;
+    let pad = hw + 2.0;
+    let x0 = (x - pad).floor().max(0.0) as i32;
+    let y0 = (y - pad).floor().max(0.0) as i32;
+    let x1 = (x + rw + pad).ceil().min(w as f32 - 1.0) as i32;
+    let y1 = (y + rh + pad).ceil().min(h as f32 - 1.0) as i32;
+    let edge = pad + 3.0;
+    let l_in = ((x + edge).ceil() as i32).clamp(x0, x1);
+    let r_in = ((x + rw - edge).floor() as i32).clamp(x0, x1);
+    for py in y0..=y1 {
+        let row_off = py as usize * w as usize * 4;
+        if (py as f32 + 0.5 - cy).abs() > rh * 0.5 - edge {
+            for px in x0..=x1 {
+                let d = sd_round_box(px as f32 + 0.5, py as f32 + 0.5, cx, cy, rw * 0.5, rh * 0.5, rad);
+                let cov = (hw + 0.5 - d.abs()).clamp(0.0, 1.0);
+                if cov > 0.003 {
+                    fx_blend_at(buf, row_off + px as usize * 4, col.0, col.1, col.2, cov * alpha);
+                }
+            }
+        } else {
+            for px in (x0..=l_in).chain(r_in..=x1) {
+                let d = sd_round_box(px as f32 + 0.5, py as f32 + 0.5, cx, cy, rw * 0.5, rh * 0.5, rad);
+                let cov = (hw + 0.5 - d.abs()).clamp(0.0, 1.0);
+                if cov > 0.003 {
+                    fx_blend_at(buf, row_off + px as usize * 4, col.0, col.1, col.2, cov * alpha);
+                }
+            }
+        }
+    }
+}
+
+/// 整圆细描边（支持任意半径，防锯齿）。
+unsafe fn fx_circle_stroke(buf: &mut [u8], w: i32, h: i32, cx: f32, cy: f32, r: f32,
+                           thick: f32, col: (u8, u8, u8), alpha: f32) {
+    if r <= 0.5 || alpha <= 0.003 {
+        return;
+    }
+    let hw = thick * 0.5;
+    let ext = r + hw + 2.5;
+    let x0 = (cx - ext).floor().max(0.0) as i32;
+    let y0 = (cy - ext).floor().max(0.0) as i32;
+    let x1 = (cx + ext).ceil().min(w as f32 - 1.0) as i32;
+    let y1 = (cy + ext).ceil().min(h as f32 - 1.0) as i32;
+    let r0 = (r - hw - 1.2).max(0.0);
+    let r1 = r + hw + 1.2;
+    let r1_2 = r1 * r1;
+    for py in y0..=y1 {
+        let dy = py as f32 + 0.5 - cy;
+        if dy.abs() > r1 { continue; }
+        // 按行弦长裁剪 x 范围，避免在整个外接正方形里空转
+        let half = (r1_2 - dy * dy).sqrt();
+        let xa = (cx - half).floor().max(x0 as f32).max(0.0) as i32;
+        let xb = (cx + half).ceil().min(x1 as f32).min((w - 1) as f32) as i32;
+        for px in xa..=xb {
+            let dx = px as f32 + 0.5 - cx;
+            let d2 = dx * dx + dy * dy;
+            if d2 < r0 * r0 || d2 > r1 * r1 {
+                continue;
+            }
+            let cov = (hw + 0.5 - (d2.sqrt() - r).abs()).clamp(0.0, 1.0);
+            if cov > 0.003 {
+                fx_blend_at(buf, (py as usize * w as usize + px as usize) * 4, col.0, col.1, col.2, cov * alpha);
+            }
+        }
+    }
+}
+
+/// 任意圆心、带圆头的圆弧（`head` 为弧末端角度弧度，`span` 为弧长弧度，支持 span>π）。
+unsafe fn fx_arc_stroke(buf: &mut [u8], w: i32, h: i32, cx: f32, cy: f32, r: f32,
+                        head: f32, span: f32, thick: f32, col: (u8, u8, u8), alpha: f32) {
+    if alpha <= 0.003 || span <= 0.01 {
+        return;
+    }
+    let span = span.min(std::f32::consts::TAU - 0.001);
+    let a0 = head - span;
+    let hw = thick * 0.5;
+    let ext = r + hw + 3.0;
+    let x0 = (cx - ext).floor().max(0.0) as i32;
+    let y0 = (cy - ext).floor().max(0.0) as i32;
+    let x1 = (cx + ext).ceil().min(w as f32 - 1.0) as i32;
+    let y1 = (cy + ext).ceil().min(h as f32 - 1.0) as i32;
+    let r0 = r - hw - 1.5;
+    let r1 = r + hw + 1.5;
+    let (s0x, s0y) = (cx + r * a0.cos(), cy + r * a0.sin());
+    let (s1x, s1y) = (cx + r * head.cos(), cy + r * head.sin());
+    let tau = std::f32::consts::TAU;
+    for py in y0..=y1 {
+        let dy = py as f32 + 0.5 - cy;
+        for px in x0..=x1 {
+            let dx = px as f32 + 0.5 - cx;
+            let d2 = dx * dx + dy * dy;
+            let dist = d2.sqrt();
+            let ang = dy.atan2(dx);
+            let rel = (ang - a0).rem_euclid(tau);
+            let d = if rel <= span {
+                if dist < r0 || dist > r1 { continue; }
+                (dist - r).abs()
+            } else {
+                let d0 = (px as f32 + 0.5 - s0x).hypot(py as f32 + 0.5 - s0y);
+                let d1 = (px as f32 + 0.5 - s1x).hypot(py as f32 + 0.5 - s1y);
+                d0.min(d1)
+            };
+            let cov = (hw + 0.5 - d).clamp(0.0, 1.0);
+            if cov > 0.003 {
+                fx_blend_at(buf, (py as usize * w as usize + px as usize) * 4, col.0, col.1, col.2, cov * alpha);
+            }
+        }
+    }
+}
+
+/// 轮盘 buffer 用的 04 轨道墨弧入口（供内环/外环 loading 直接调用）。
+unsafe fn draw_orbit_arc(buf: &mut [u8], bw: i32, bh: i32, cx: f32, cy: f32, r: f32,
+                         t_ms: f32, hw: f32, col: (u8, u8, u8), alpha: f32, _soft: bool) {
+    if t_ms < 55.0 || alpha <= 0.003 {
+        return;
+    }
+    let grow = fx_ease_cubic(fx_seg(t_ms, 55.0, 210.0));
+    let span = lerp(0.6, 4.5, grow);
+    let a = if t_ms < 120.0 { fx_seg(t_ms, 55.0, 120.0) } else { 1.0 };
+    let head = ((t_ms - 55.0) / 860.0) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+    fx_arc_stroke(buf, bw, bh, cx, cy, r, head, span, hw * 2.0, col, alpha * a);
+}
+
+/// 双线性采样源窗口 RGB（u,v ∈ 0..1；内部用无边界检查指针读取，坐标已钳死）。
+/// 整数 8.8 定点双线性：纯整数乘加 + `>>16`（权重和 65536），无浮点 floor/转换/饱和分支，
+/// 比浮点版本快约 4 倍且避免了浮点 `as u8` 的上下限比较序列。
+#[inline(always)]
+unsafe fn fx_blend_ptr(p: *mut u8, r: u8, g: u8, b: u8, a: f32) {
+    if a <= 0.003 { return; }
+    let sa = (a.min(1.0) * 255.0 + 0.5) as u32;
+    if sa >= 252 {
+        p.write(b); p.add(1).write(g); p.add(2).write(r); p.add(3).write(255);
+        return;
+    }
+    let inv = 255 - sa;
+    p.write(((b as u32 * sa + p.read() as u32 * inv + 127) / 255) as u8);
+    p.add(1).write(((g as u32 * sa + p.add(1).read() as u32 * inv + 127) / 255) as u8);
+    p.add(2).write(((r as u32 * sa + p.add(2).read() as u32 * inv + 127) / 255) as u8);
+    p.add(3).write((sa + (p.add(3).read() as u32 * inv + 127) / 255) as u8);
+}
+
+#[inline(always)]
+unsafe fn fx_sample_ptr(src: *const u8, sw: i32, sh: i32, u: f32, v: f32) -> (u8, u8, u8) {
+    if sw <= 1 || sh <= 1 {
+        return (255, 255, 255);
+    }
+    let mx = sw - 1;
+    let my = sh - 1;
+    let fx = ((u.clamp(0.0, 1.0) * mx as f32 * 256.0) as i32).clamp(0, mx * 256 - 1);
+    let fy = ((v.clamp(0.0, 1.0) * my as f32 * 256.0) as i32).clamp(0, my * 256 - 1);
+    let x0 = fx >> 8;
+    let y0 = fy >> 8;
+    let tx = (fx & 255) as u32;
+    let ty = (fy & 255) as u32;
+    let stride = (sw as usize) * 4;
+    let base = (y0 as usize) * stride + (x0 as usize) * 4;
+    let p = src.add(base);
+    let row1 = p.add(stride);
+    let w00 = (256 - tx) * (256 - ty);
+    let w10 = tx * (256 - ty);
+    let w01 = (256 - tx) * ty;
+    let w11 = tx * ty;
+    let b = ((*p as u32 * w00 + p.add(4).read() as u32 * w10 + row1.read() as u32 * w01 + row1.add(4).read() as u32 * w11) >> 16) as u8;
+    let g = ((*p.add(1) as u32 * w00 + p.add(5).read() as u32 * w10 + row1.add(1).read() as u32 * w01 + row1.add(5).read() as u32 * w11) >> 16) as u8;
+    let r = ((*p.add(2) as u32 * w00 + p.add(6).read() as u32 * w10 + row1.add(2).read() as u32 * w01 + row1.add(6).read() as u32 * w11) >> 16) as u8;
+    (r, g, b)
+}
+
+#[inline(always)]
+unsafe fn fx_sample(src: &[u8], sw: i32, sh: i32, u: f32, v: f32) -> (u8, u8, u8) {
+    if sw <= 1 || sh <= 1 {
+        return (255, 255, 255);
+    }
+    let mx = sw - 1;
+    let my = sh - 1;
+    let fx = ((u.clamp(0.0, 1.0) * mx as f32 * 256.0) as i32).clamp(0, mx * 256 - 1);
+    let fy = ((v.clamp(0.0, 1.0) * my as f32 * 256.0) as i32).clamp(0, my * 256 - 1);
+    let x0 = fx >> 8;
+    let y0 = fy >> 8;
+    let tx = (fx & 255) as u32;
+    let ty = (fy & 255) as u32;
+    // x0 <= sw-2、y0 <= sh-2，因此 x0+1 / y0+1 必定不越界
+    let stride = (sw as usize) * 4;
+    let base = (y0 as usize) * stride + (x0 as usize) * 4;
+    let p = src.as_ptr().add(base);
+    let row1 = p.add(stride);
+    let w00 = (256 - tx) * (256 - ty);
+    let w10 = tx * (256 - ty);
+    let w01 = (256 - tx) * ty;
+    let w11 = tx * ty;
+    let b = ((*p as u32 * w00 + p.add(4).read() as u32 * w10 + row1.read() as u32 * w01 + row1.add(4).read() as u32 * w11) >> 16) as u8;
+    let g = ((*p.add(1) as u32 * w00 + p.add(5).read() as u32 * w10 + row1.add(1).read() as u32 * w01 + row1.add(5).read() as u32 * w11) >> 16) as u8;
+    let r = ((*p.add(2) as u32 * w00 + p.add(6).read() as u32 * w10 + row1.add(2).read() as u32 * w01 + row1.add(6).read() as u32 * w11) >> 16) as u8;
+    (r, g, b)
+}
+
+/// 抓整张虚拟屏幕干净快照（不带 CAPTUREBLT → 分层轮盘天然不被拍进去）。
+unsafe fn capture_clean_snap() -> Option<FxClean> {
+    let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if vw <= 0 || vh <= 0 || (vw as i64 * vh as i64) > 80_000_000 {
+        return None;
+    }
+    let (bits, mdc, bmp) = make_dib(vw, vh);
+    if bits.is_null() || mdc.is_invalid() || bmp.is_invalid() {
+        return None;
+    }
+    let sdc = GetDC(None);
+    let mut ok = false;
+    if !sdc.is_invalid() {
+        ok = BitBlt(mdc, 0, 0, vw, vh, sdc, vx, vy, SRCCOPY).is_ok();
+        let _ = ReleaseDC(None, sdc);
+    }
+    let mut px = Vec::new();
+    if ok {
+        px.extend_from_slice(std::slice::from_raw_parts(bits, (vw * vh * 4) as usize));
+        // 一次性把 alpha 写成 255：之后每帧铺干净底图只需整段 memcpy，无需逐像素改 alpha
+        for c in px.chunks_exact_mut(4) {
+            c[3] = 255;
+        }
+    }
+    let _ = DeleteObject(HGDIOBJ(bmp.0));
+    let _ = DeleteDC(mdc);
+    if !ok || mostly_black(&px) {
+        return None;
+    }
+    Some(FxClean { x0: vx, y0: vy, w: vw, h: vh, px, t0: now_s() })
+}
+
+fn fx_log(msg: &str) {
+    diag_line(&format!("{}\\radial_log.txt", log_dir()), &format!("[fx] {}", msg));
+}
+
+/// 可见窗口的 DWM 实际外框（不含 Win11 隐形缩放边框），失败退回 GetWindowRect。
+unsafe fn fx_frame_rect(hwnd: HWND) -> Option<RECT> {
+    let mut r = RECT::default();
+    if GetWindowRect(hwnd, &mut r).is_err() {
+        return None;
+    }
+    let mut dr = RECT::default();
+    if windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(
+        hwnd,
+        windows::Win32::Graphics::Dwm::DWMWA_EXTENDED_FRAME_BOUNDS,
+        &mut dr as *mut _ as *mut c_void,
+        std::mem::size_of::<RECT>() as u32,
+    ).is_ok() && dr.right > dr.left && dr.bottom > dr.top {
+        r = dr;
+    }
+    Some(r)
+}
+
+/// 抓目标窗口一帧像素（PrintWindow 优先；失败或全黑退屏幕 BitBlt）。返回 BGRA、alpha 全置 255。
+unsafe fn capture_window_img(hwnd: HWND, rc: &RECT) -> Option<(Vec<u8>, i32, i32)> {
+    use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    if w < 40 || h < 40 || w > 12000 || h > 12000 {
+        return None;
+    }
+    let (bits, mdc, bmp) = make_dib(w, h);
+    if bits.is_null() || mdc.is_invalid() || bmp.is_invalid() {
+        return None;
+    }
+    let pw_ok = PrintWindow(hwnd, mdc, PRINT_WINDOW_FLAGS(2)).as_bool();
+    let mut used_screen = false;
+    let mut px = if pw_ok {
+        std::slice::from_raw_parts(bits, (w * h * 4) as usize).to_vec()
+    } else {
+        Vec::new()
+    };
+    if !pw_ok || mostly_black(&px) {
+        std::ptr::write_bytes(bits, 0, (w * h * 4) as usize);
+        let sdc = GetDC(None);
+        let mut ok = false;
+        if !sdc.is_invalid() {
+            ok = BitBlt(mdc, 0, 0, w, h, sdc, rc.left, rc.top, SRCCOPY).is_ok();
+            let _ = ReleaseDC(None, sdc);
+        }
+        if ok {
+            used_screen = true;
+            px = std::slice::from_raw_parts(bits, (w * h * 4) as usize).to_vec();
+        } else if px.is_empty() {
+            let _ = DeleteObject(HGDIOBJ(bmp.0));
+            let _ = DeleteDC(mdc);
+            return None;
+        }
+    }
+    let _ = DeleteObject(HGDIOBJ(bmp.0));
+    let _ = DeleteDC(mdc);
+    for p in px.chunks_exact_mut(4) {
+        p[3] = 255;
+    }
+    fx_log(&format!("capture {}x{} pw_ok={} screen_fallback={}", w, h, pw_ok, used_screen));
+    Some((px, w, h))
+}
+
+/// E 神灯倾流：48 条水平切片几何（与设计稿 `genieGeometry` 一致；u 钳 0..1 杜绝负底数分数次幂 NaN）。
+struct GenieGeo {
+    ys: [f32; 49],
+    ws: [f32; 49],
+    xs: [f32; 49],
+}
+
+fn fx_genie_geo(u: f32, ix: f32, iy: f32, tx: f32, ty: f32, tw: f32, th: f32) -> GenieGeo {
+    let n = 48usize;
+    let a = 1.15f32;
+    let b = 3.1f32;
+    let tcx = tx + tw * 0.5;
+    let mut g = GenieGeo { ys: [0.0; 49], ws: [0.0; 49], xs: [0.0; 49] };
+    let uc = u.clamp(0.0, 1.0);
+    for i in 0..=n {
+        let fy = i as f32 / n as f32;
+        // p 随指数增大而增大：顶部 fy=0 指数 a+b=4.25 大 → 先飞出；底部 fy=1 指数 a=1.15 小 → 拖尾后收拢
+        let p = 1.0 - (1.0 - uc).max(0.0).powf(a + b * (1.0 - fy));
+        let ey = fx_ease_sine(p);
+        g.ys[i] = lerp(iy + (fy - 0.5) * 24.0, ty + fy * th, ey) - (p * std::f32::consts::PI).sin() * (1.0 - fy) * 20.0;
+        // 宽度与高度用同一缓动 ey：杜绝 easeOutCubic 让宽度早早撑满而高度还在半途（扁平白饼）的问题
+        g.ws[i] = lerp(36.0, tw, ey);
+        g.xs[i] = lerp(ix, tcx, fx_ease_sine(p)) + (p * std::f32::consts::PI).sin() * (0.4 - fy) * 28.0;
+    }
+    for i in 1..=n {
+        g.ys[i] = g.ys[i].max(g.ys[i - 1] + 0.4);
+    }
+    g
+}
+
+unsafe fn fx_draw_genie(buf: &mut [u8], w: i32, h: i32, src: &[u8], sw: i32, sh: i32,
+                        ix: f32, iy: f32, tx: f32, ty: f32, tw: f32, th: f32,
+                        t: f32, alpha_mul: f32) {
+    if t < 0.0 || alpha_mul <= 0.003 {
+        return;
+    }
+    let fly = 560.0f32;
+    let raw_u = (t / fly).clamp(0.0, 1.0);
+    let u_main = if raw_u <= 0.80 {
+        (raw_u / 0.80) * 0.94
+    } else {
+        0.94 + fx_ease_back((raw_u - 0.80) / 0.20, 1.1) * 0.06
+    };
+    let g = fx_genie_geo(u_main, ix, iy, tx, ty, tw, th);
+    let wob_t = t - fly * 0.80;
+    let wob = if wob_t > 0.0 {
+        (wob_t / 34.0).sin() * (-wob_t / 95.0).exp() * 0.03 * (1.0 - fx_seg(raw_u, 0.90, 1.0))
+    } else { 0.0 };
+
+    // 液颈外沿一圈柔和暗影（只算边缘带，开销极小）
+    let sh_alpha = 0.16 * clamp01(raw_u / 0.12) * (1.0 - fx_seg(raw_u, 0.88, 1.0)) * alpha_mul;
+    if sh_alpha > 0.004 {
+        let y0 = (g.ys[0] - 14.0).floor().max(0.0) as i32;
+        let y1 = (g.ys[48] + 14.0).ceil().min(h as f32 - 1.0) as i32;
+        let mut band = 0usize;
+        for py in y0..=y1 {
+            let fy = py as f32 + 0.5;
+            while band < 47 && fy > g.ys[band + 1] {
+                band += 1;
+            }
+            let seg_h = (g.ys[band + 1] - g.ys[band]).max(0.5);
+            let vv = ((fy - g.ys[band]) / seg_h).clamp(0.0, 1.0);
+            let wL = g.ws[band] * (1.0 + wob);
+            let wR = g.ws[band + 1] * (1.0 + wob);
+            let cxl = g.xs[band] - wL * 0.5;
+            let cxr = g.xs[band] + wL * 0.5;
+            let dxl = (g.xs[band + 1] - wR * 0.5 - cxl) * vv;
+            let dxr = (g.xs[band + 1] + wR * 0.5 - cxr) * vv;
+            let xl = cxl + dxl;
+            let xr = cxr + dxr;
+            for k2 in 0..16 {
+                let t2 = 1.0 - k2 as f32 / 16.0;
+                let a2 = sh_alpha * t2 * t2 * 0.55;
+                let sx0 = (xl - 16.0 + k2 as f32) as i32;
+                let sx1 = (xr + k2 as f32) as i32;
+                fx_blend(buf, w, h, sx0, py + 6, 0, 0, 0, a2);
+                fx_blend(buf, w, h, sx1, py + 6, 0, 0, 0, a2);
+            }
+        }
+    }
+
+    // 48 条双线性仿射剪切条：从下到上画，每条底边多画 1.2px 盖缝（与设计稿一致）。
+    // 按不相交的 3 个水平行带并行到 3 个 scoped 线程：不同带不共享任何像素行，写内存零竞争，Z 序覆盖顺序保持不变。
+    let alpha = clamp01(raw_u / 0.14) * alpha_mul;
+    if alpha <= 0.003 {
+        return;
+    }
+    let y_all0 = (g.ys.iter().cloned().fold(f32::MAX, f32::min).floor() as i32).max(0);
+    let y_all1 = (g.ys.iter().cloned().fold(f32::MIN, f32::max).ceil() as i32 + 3).min(h - 1);
+    if y_all1 < y_all0 {
+        return;
+    }
+    let bp = buf.as_mut_ptr() as usize;
+    let sp = src.as_ptr() as usize;
+    let third = ((y_all1 - y_all0 + 1) / 3).max(1);
+    let gref: &GenieGeo = &g;
+    std::thread::scope(|s| {
+        for b in 0..3i32 {
+            let by_lo = y_all0 + b * third;
+            let by_hi = if b == 2 { y_all1 } else { (y_all0 + (b + 1) * third - 1).min(y_all1) };
+            if by_lo > by_hi { continue; }
+            s.spawn(move || unsafe {
+                fx_genie_band_ptr(bp, w, h, sp, sw, sh, gref, wob, tw, th, alpha, by_lo, by_hi);
+            });
+        }
+    });
+}
+
+unsafe fn fx_genie_band_ptr(bp: usize, w: i32, h: i32, sp: usize, sw: i32, sh: i32,
+                            g: &GenieGeo, wob: f32, tw: f32, th: f32, alpha: f32,
+                            band_y0: i32, band_y1: i32) {
+    for i in (0..48).rev() {
+        let yt = g.ys[i];
+        let yb = g.ys[i + 1];
+        let hh = (yb - yt) + 1.2;
+        let wt = g.ws[i] * (1.0 + wob);
+        let wb = g.ws[i + 1] * (1.0 + wob);
+        let xlt = g.xs[i] - wt * 0.5;
+        let xlb = g.xs[i + 1] - wb * 0.5;
+        let bx0 = xlt.min(xlb).floor().max(0.0) as i32;
+        let bx1 = (xlt + wt).max(xlb + wb).ceil().min(w as f32 - 1.0) as i32;
+        let by0 = (yt.floor() as i32).max(band_y0);
+        let by1 = ((yb + 1.2).ceil() as i32).min(band_y1);
+        if bx0 > bx1 || by0 > by1 {
+            continue;
+        }
+        let inv_hh = 1.0 / hh.max(0.5);
+        for py in by0..=by1 {
+            let v = ((py as f32 + 0.5 - yt) * inv_hh).clamp(0.0, 1.0);
+            let xl = xlt + (xlb - xlt) * v;
+            let ww = (wt + (wb - wt) * v).max(0.5);
+            let inv_ww = 1.0 / ww;
+            let px0 = ((xl - 0.5) as i32).max(bx0);
+            let px1 = ((xl + ww + 0.5) as i32).min(bx1);
+            if px0 > px1 {
+                continue;
+            }
+            let sv = ((i as f32 + v) / 48.0).clamp(0.0, 0.999999);
+            let ly = ((i as f32 + v) / 48.0) * th;
+            // 内部像素（远离四角 10px）圆角覆盖率恒为 1，直接走免 SDF 快路径
+            let corner_m = 10.0f32;
+            let row_base = py as usize * w as usize * 4;
+            if ww < corner_m * 2.0 + 4.0 {
+                for px in px0..=px1 {
+                    let u = ((px as f32 + 0.5 - xl) * inv_ww).clamp(0.0, 1.0);
+                    let cc = fx_corner_cov(u * tw, ly, tw, th, 8.0);
+                    if cc > 0.01 {
+                        let (r, gg, b) = fx_sample_ptr(sp as *const u8, sw, sh, u, sv);
+                        fx_blend_ptr((bp + row_base + px as usize * 4) as *mut u8, r, gg, b, alpha * cc);
+                    }
+                }
+            } else {
+                for px in px0..=px1 {
+                    let u = ((px as f32 + 0.5 - xl) * inv_ww).clamp(0.0, 1.0);
+                    // 快速内部判断：横坐标远离左右 10px 且纵坐标不在顶底 10px 内时 cc=1
+                    let lx = u * tw;
+                    let cc = if lx > corner_m && lx < tw - corner_m && ly > corner_m && ly < th - corner_m {
+                        1.0
+                    } else {
+                        fx_corner_cov(lx, ly, tw, th, 8.0)
+                    };
+                    if cc > 0.99 && alpha >= 0.995 {
+                        let (r, gg, b) = fx_sample_ptr(sp as *const u8, sw, sh, u, sv);
+                        let p = (bp as *mut u8).add(row_base + px as usize * 4);
+                        p.write(b); p.add(1).write(gg); p.add(2).write(r); p.add(3).write(255);
+                    } else if cc > 0.01 {
+                        let (r, gg, b) = fx_sample_ptr(sp as *const u8, sw, sh, u, sv);
+                        fx_blend_ptr((bp + row_base + px as usize * 4) as *mut u8, r, gg, b, alpha * cc);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Quad4 {
+    tl: (f32, f32),
+    tr: (f32, f32),
+    br: (f32, f32),
+    bl: (f32, f32),
+}
+
+fn fx_spatial_quad_at(t: f32, ix: f32, iy: f32, tcx: f32, tcy: f32, tw: f32, th: f32) -> (Quad4, f32, f32) {
+    let u = (t / 560.0).clamp(0.0, 1.0);
+    let s = lerp(0.20, 1.0, fx_ease_back(u, 1.35));
+    let ep = fx_ease_cubic(u);
+    let ry = lerp(-0.68, 0.0, ep);
+    let rx = lerp(0.44, 0.0, ep);
+    let rz = lerp(-0.22, 0.0, ep);
+    let cx = lerp(ix + 20.0, tcx, fx_ease_quart(u));
+    let cy = lerp(iy - 12.0, tcy, fx_ease_quart(u));
+    let fov = 1050.0f32;
+    let (sin_y, cos_y) = ry.sin_cos();
+    let (sin_x, cos_x) = rx.sin_cos();
+    let (sin_z, cos_z) = rz.sin_cos();
+    let proj = |lx: f32, ly: f32| -> (f32, f32) {
+        let x = lx * cos_z - ly * sin_z;
+        let y = lx * sin_z + ly * cos_z;
+        let x1 = x * cos_y;
+        let z1 = x * sin_y;
+        let y2 = y * cos_x - z1 * sin_x;
+        let z2 = y * sin_x + z1 * cos_x;
+        let ps = fov / (fov + z2).max(50.0);
+        (cx + x1 * ps * s, cy + y2 * ps * s)
+    };
+    let hw = tw * 0.5;
+    let hh = th * 0.5;
+    (Quad4 { tl: proj(-hw, -hh), tr: proj(hw, -hh), br: proj(hw, hh), bl: proj(-hw, hh) },
+        (u / 0.14).clamp(0.0, 1.0), u)
+}
+
+#[inline(always)]
+fn py_idx(w: i32, x: i32, y: i32) -> usize {
+    (y as usize * w as usize + x as usize) * 4
+}
+
+/// 四边形边缘柔和投影（逐列只扫顶/底外沿，支持 y_lo..=y_hi 行带裁剪供多线程无重叠并行）。
+unsafe fn fx_quad_shadow_band(bp: usize, w: i32, h: i32, q: &Quad4, alpha: f32, y_lo: i32, y_hi: i32) {
+    if alpha <= 0.003 {
+        return;
+    }
+    let xmin = q.tl.0.min(q.bl.0).floor().max(0.0) as i32;
+    let xmax = q.tr.0.max(q.br.0).ceil().min(w as f32 - 1.0) as i32;
+    if xmax <= xmin {
+        return;
+    }
+    let dx_top = (q.tr.0 - q.tl.0).max(1.0);
+    let dx_bot = (q.br.0 - q.bl.0).max(1.0);
+    let mut w_top = [0.0f32; 24];
+    let mut w_bot = [0.0f32; 24];
+    for k2 in 0..24 {
+        let off = (k2 as f32 - 12.0).abs() / 12.0;
+        let a2 = alpha * (1.0 - off) * (1.0 - off) * 0.9;
+        w_top[k2] = if a2 > 0.002 { a2 } else { 0.0 };
+        w_bot[k2] = if a2 * 1.15 > 0.002 { a2 * 1.15 } else { 0.0 };
+    }
+    let tx0 = q.tl.0.min(q.tr.0);
+    let tx1 = q.tl.0.max(q.tr.0);
+    let bx0 = q.bl.0.min(q.br.0);
+    let bx1 = q.bl.0.max(q.br.0);
+    for px in xmin..=xmax {
+        let x = px as f32 + 0.5;
+        let in_top = x >= tx0 && x <= tx1;
+        let in_bot = x >= bx0 && x <= bx1;
+        if !in_top && !in_bot { continue; }
+        let t0 = ((x - q.tl.0) / dx_top).clamp(0.0, 1.0);
+        let t1 = ((x - q.bl.0) / dx_bot).clamp(0.0, 1.0);
+        let ty = lerp(q.tl.1, q.tr.1, t0);
+        let by = lerp(q.bl.1, q.br.1, t1);
+        for k2 in 0..24 {
+            let a2 = w_top[k2];
+            let b2 = w_bot[k2];
+            if a2 > 0.0 || b2 > 0.0 {
+                if in_top && a2 > 0.0 {
+                    let yy = (ty + 10.0 + k2 as f32 - 12.0) as i32;
+                    if yy >= y_lo && yy <= y_hi {
+                        fx_blend_ptr((bp as *mut u8).add(py_idx(w, px, yy)), 0, 0, 0, a2);
+                    }
+                }
+                if in_bot && b2 > 0.0 {
+                    let yb = (by + 14.0 - k2 as f32) as i32;
+                    if yb >= y_lo && yb <= y_hi {
+                        fx_blend_ptr((bp as *mut u8).add(py_idx(w, px, yb)), 0, 0, 0, b2);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 竖条插值绘制透视四边形窗口（40 条竖片，与设计稿 drawQuadWin 同法）。
+/// 主窗口（alpha 较高）的 40 条竖片 x 区间互不重叠，拆给 3 个 scoped 线程并行光栅化。
+unsafe fn fx_quad_cols(w: i32, h: i32, q: &Quad4) -> Option<(i32, i32, i32, Vec<(f32, f32, f32, f32, bool)>)> {
+    let qx0 = q.tl.0.min(q.bl.0).floor().max(0.0) as i32;
+    let qx1 = (q.tr.0.max(q.br.0).ceil() as i32).min(w - 1);
+    if qx1 < qx0 { return None; }
+    let qy0 = (q.tl.1.min(q.tr.1).floor().max(0.0) as i32).max(0);
+    let qy1 = (q.bl.1.max(q.br.1).ceil() as i32).min(h - 1);
+    if qy1 < qy0 { return None; }
+    let qw = (qx1 - qx0 + 1) as usize;
+    let mut cols = vec![(0.0f32, 0.0f32, 0.0f32, 0.0f32, false); qw];
+    let slices = 40usize;
+    for i in 0..slices {
+        let u0 = i as f32 / slices as f32;
+        let u1 = (i + 1) as f32 / slices as f32;
+        let x0 = lerp(q.tl.0, q.tr.0, u0);
+        let x1 = lerp(q.tl.0, q.tr.0, u1);
+        let bx0 = ((x0 - 0.5).ceil() as i32).max(qx0);
+        let bx1 = ((x1 - 0.5).ceil() as i32).min(qx1 + 1) - 1;
+        if bx0 > bx1 || (x1 - x0).abs() < 0.01 { continue; }
+        let inv_dx = 1.0 / (x1 - x0).max(0.5);
+        for px in bx0..=bx1 {
+            let um = ((px as f32 + 0.5 - x0) * inv_dx).clamp(0.0, 1.0);
+            let ug = u0 + (u1 - u0) * um;
+            let ty = lerp(q.tl.1, q.tr.1, ug);
+            let by = lerp(q.bl.1, q.br.1, ug);
+            let inv_hh = 1.0 / (by - ty).max(1.0);
+            cols[(px - qx0) as usize] = (ug, ty, inv_hh, by, true);
+        }
+    }
+    Some((qx0, qy0, qy1, cols))
+}
+
+unsafe fn fx_quad_rows_ptr(bp: usize, w: i32, h: i32, sp: *const u8, sw: i32, sh: i32,
+                           qx0: i32, cols: &[(f32, f32, f32, f32, bool)], q: &Quad4, tw: f32, th: f32,
+                           alpha: f32, fast_nn: bool, y_lo: i32, y_hi: i32) {
+    let opaque_fast = alpha >= 0.995;
+    let sa_base = (alpha.min(1.0) * 255.0 + 0.5) as u32;
+    let inv_base = 255u32 - sa_base;
+    let x_end = (qx0 + cols.len() as i32 - 1).min(w - 1);
+    let y_lo = y_lo.max(0);
+    let y_hi = y_hi.min(h - 1);
+    if x_end < qx0 || y_hi < y_lo { return; }
+    let smx = (sw - 1).max(1) as f32;
+    let smy = (sh - 1).max(1) as f32;
+    let sh_max = (sh - 1).max(0) as usize;
+    let sw_stride = (sw as usize) * 4;
+    let swi = (sw - 1).max(0) as usize;
+    let mut s_tab = [0u16; 256];
+    let mut d_tab = [0u16; 256];
+    for i in 0..256usize {
+        s_tab[i] = ((i as u32 * sa_base + 127) / 255) as u16;
+        d_tab[i] = ((i as u32 * inv_base + 127) / 255) as u16;
+    }
+    let edges = [(q.tl, q.tr), (q.tr, q.br), (q.br, q.bl), (q.bl, q.tl)];
+    for py in y_lo..=y_hi {
+        let fy = py as f32 + 0.5;
+        // 凸四边形逐行精确求交：只扫该行真正落在四边形内的 x 区间，跳过 bbox 内大量空白
+        let mut rx0 = f32::MAX;
+        let mut rx1 = f32::MIN;
+        for (a, b) in edges {
+            if (a.1 <= fy && b.1 > fy) || (b.1 <= fy && a.1 > fy) {
+                let ix = a.0 + (fy - a.1) * (b.0 - a.0) / (b.1 - a.1);
+                if ix < rx0 { rx0 = ix; }
+                if ix > rx1 { rx1 = ix; }
+            }
+        }
+        if rx0 > rx1 { continue; }
+        let r0 = (rx0.ceil() as i32).max(qx0);
+        let r1 = ((rx1 - 1.0).floor() as i32).min(x_end);
+        if r0 > r1 { continue; }
+        let row_base = (bp as *mut u8).add(py as usize * w as usize * 4);
+        if fast_nn {
+            for px in r0..=r1 {
+                let (ug, ty, inv_hh, by, valid) = cols[(px - qx0) as usize];
+                if !valid || fy < ty || fy >= by { continue; }
+                let vv = (fy - ty) * inv_hh;
+                let x = (ug * smx) as usize;
+                let y = (vv * smy) as usize;
+                let sr = sp.add(y.min(sh_max) * sw_stride + x.min(swi) * 4);
+                let p32 = row_base.add(px as usize * 4) as *mut u32;
+                let dst = p32.read();
+                let d0 = dst as u8 as usize;
+                let d1 = ((dst >> 8) as u8) as usize;
+                let d2 = ((dst >> 16) as u8) as usize;
+                let d3 = (dst >> 24) as u8 as usize;
+                let ob = s_tab[sr.read() as usize] as u32 + d_tab[d0] as u32;
+                let og = s_tab[sr.add(1).read() as usize] as u32 + d_tab[d1] as u32;
+                let or = s_tab[sr.add(2).read() as usize] as u32 + d_tab[d2] as u32;
+                let oa = sa_base.min(255) + d_tab[d3] as u32;
+                p32.write((ob.min(255)) | (og.min(255) << 8) | (or.min(255) << 16) | (oa.min(255) << 24));
+            }
+            continue;
+        }
+        for px in r0..=r1 {
+            let (ug, ty, inv_hh, by, valid) = cols[(px - qx0) as usize];
+            if !valid || fy < ty - 0.5 || fy > by + 0.5 {
+                continue;
+            }
+            let vv = ((fy - ty) * inv_hh).clamp(0.0, 1.0);
+            let lx = ug * tw;
+            let ly = vv * th;
+            let interior = lx > 10.0 && lx < tw - 10.0 && ly > 10.0 && ly < th - 10.0;
+            if !interior {
+                let cc = fx_corner_cov(lx, ly, tw, th, 8.0);
+                if cc <= 0.01 { continue; }
+                if fast_nn {
+                    let x = (ug.clamp(0.0, 1.0) * smx) as usize;
+                    let y = (vv * smy) as usize;
+                    let sr = sp.add(y.min(sh_max) * sw_stride + x.min((sw - 1).max(0) as usize) * 4);
+                    fx_blend_ptr(row_base.add(px as usize * 4), sr.add(2).read(), sr.add(1).read(), sr.read(), alpha * cc);
+                } else {
+                    let (r, g, b) = fx_sample_ptr(sp, sw, sh, ug, vv);
+                    fx_blend_ptr(row_base.add(px as usize * 4), r, g, b, alpha * cc);
+                }
+                continue;
+            }
+            let p = row_base.add(px as usize * 4);
+            let x = (ug.clamp(0.0, 1.0) * smx) as usize;
+            let y = (vv * smy) as usize;
+            let sr = sp.add(y.min(sh_max) * sw_stride + x.min((sw - 1).max(0) as usize) * 4);
+            if fast_nn {
+                let b = sr.read() as u32;
+                let g = sr.add(1).read() as u32;
+                let r = sr.add(2).read() as u32;
+                p.write(((b * sa_base + p.read() as u32 * inv_base + 127) / 255) as u8);
+                p.add(1).write(((g * sa_base + p.add(1).read() as u32 * inv_base + 127) / 255) as u8);
+                p.add(2).write(((r * sa_base + p.add(2).read() as u32 * inv_base + 127) / 255) as u8);
+                p.add(3).write((sa_base + (p.add(3).read() as u32 * inv_base + 127) / 255) as u8);
+            } else if opaque_fast {
+                let (r, g, b) = fx_sample_ptr(sp, sw, sh, ug, vv);
+                p.write(b); p.add(1).write(g); p.add(2).write(r); p.add(3).write(255);
+            } else {
+                let (r, g, b) = fx_sample_ptr(sp, sw, sh, ug, vv);
+                fx_blend_ptr(p, r, g, b, alpha);
+            }
+        }
+    }
+}
+
+
+unsafe fn fx_draw_spatial(buf: &mut [u8], w: i32, h: i32, src: &[u8], sw: i32, sh: i32,
+                          ix: f32, iy: f32, tx: f32, ty: f32, tw: f32, th: f32,
+                          t: f32, alpha_mul: f32) {
+    if t < 0.0 || alpha_mul <= 0.003 {
+        return;
+    }
+    let tcx = tx + tw * 0.5;
+    let tcy = ty + th * 0.5;
+    let (cur_q, cur_a, cur_u) = fx_spatial_quad_at(t, ix, iy, tcx, tcy, tw, th);
+    // 残影在 cur_u 0.22→0.40 间退场：尾段主窗口已盖住残影，减少后段像素开销
+    let gh_fade = (1.0 - fx_seg(cur_u, 0.22, 0.40)) * (1.0 - cur_u);
+    let mut layers: Vec<(Quad4, Vec<(f32, f32, f32, f32, bool)>, i32, i32, f32, bool)> = Vec::new();
+    let mut min_y = h;
+    let mut max_y = -1;
+    if gh_fade > 0.005 {
+        for (dt, wgt) in [(84.0f32, 0.09f32), (42.0, 0.16)] {
+            let (gq, ga, _) = fx_spatial_quad_at((t - dt).max(0.0), ix, iy, tcx, tcy, tw, th);
+            let alpha = ga * wgt * gh_fade * alpha_mul;
+            if alpha <= 0.006 { continue; }
+            if let Some((qx0, qy0, qy1, cols)) = fx_quad_cols(w, h, &gq) {
+                min_y = min_y.min(qy0);
+                max_y = max_y.max(qy1);
+                layers.push((gq, cols, qx0, 0, alpha, true));
+                let _ = (qy0, qy1);
+            }
+        }
+    }
+    let sh_fade = 1.0 - fx_seg(cur_u, 0.85, 1.0);
+    let cur_alpha = cur_a * alpha_mul;
+    if cur_alpha > 0.004 {
+        let shadow_a = 0.26 * cur_a * sh_fade * alpha_mul;
+        if shadow_a > 0.003 {
+            fx_quad_shadow_band(buf.as_mut_ptr() as usize, w, h, &cur_q, shadow_a, 0, h - 1);
+        }
+        if let Some((qx0, qy0, qy1, cols)) = fx_quad_cols(w, h, &cur_q) {
+            min_y = min_y.min(qy0);
+            max_y = max_y.max(qy1);
+            layers.push((cur_q, cols, qx0, 0, cur_alpha, false));
+        }
+    }
+    if !layers.is_empty() && max_y >= min_y {
+        let bp = buf.as_mut_ptr() as usize;
+        let sp = src.as_ptr() as usize;
+        // 每个线程负责一段不重叠的水平行带，在行带内部按「残影2→残影1→主窗」自底向上合成。
+        // 整帧只起一次并行，不再每个四边形各起一轮线程，避免线程争抢导致的帧时间抖动。
+        std::thread::scope(|s| {
+            let span = (max_y - min_y + 1).max(1);
+            let third = (span / 3).max(1);
+            for b in 0..3i32 {
+                let r0 = (min_y + b * third).max(0);
+                let r1 = if b == 2 { max_y } else { (min_y + (b + 1) * third - 1).min(max_y) }.min(h - 1);
+                if r0 > r1 { continue; }
+                let lref: &[(Quad4, Vec<(f32, f32, f32, f32, bool)>, i32, i32, f32, bool)] = &layers[..];
+                s.spawn(move || unsafe {
+                    for (q, cols, qx0, _, alpha, nn) in lref {
+                        fx_quad_rows_ptr(bp, w, h, sp as *const u8, sw, sh, *qx0, cols, q, tw, th, *alpha, *nn, r0, r1);
+                    }
+                });
+            }
+        });
+    }
+    let ring_u = fx_seg(t, 0.0, 420.0);
+    if ring_u > 0.0 && ring_u < 1.0 {
+        let e = fx_ease_cubic(ring_u);
+        fx_circle_stroke(buf, w, h, ix, iy, 20.0 + e * 170.0, 5.0 * (1.0 - ring_u) + 1.0,
+            (255, 255, 255), 0.32 * (1.0 - ring_u) * alpha_mul);
+        fx_circle_stroke(buf, w, h, ix, iy, 24.0 + e * 180.0, 1.2,
+            (23, 23, 26), 0.32 * (1.0 - ring_u) * alpha_mul);
+    }
+}
+
+const FX_ORIGAMI_DUR: f32 = 580.0;
+const FX_BLINDS_DUR: f32 = 560.0;
+const FX_F_TOP: f32 = 0.33;
+const FX_F_MID: f32 = 0.34;
+
+#[derive(Clone, Copy, Debug)]
+enum FxQuadContent {
+    Sub { u0: f32, v0: f32, u1: f32, v1: f32 },
+    PaperBack,
+    SlatBack,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum FxLayerKind {
+    Quad { content: FxQuadContent, round_r: f32, stroke_a: f32 },
+    Line { a: (f32, f32), b: (f32, f32), col: (u8, u8, u8), half_w: f32 },
+}
+
+/// 一帧内一个按画家算法顺序合成的图层（四边形子区域/程序化纸背/卡背，或一条抗锯齿线段）。
+struct FxLayer {
+    kind: FxLayerKind,
+    q: Quad4,
+    feat_w: f32,
+    feat_h: f32,
+    alpha: f32,
+    shadow_a: f32,
+    qy0: i32,
+    qy1: i32,
+}
+
+impl FxLayer {
+    fn quad(h_limit: i32, q: Quad4, content: FxQuadContent, feat_w: f32, feat_h: f32,
+            alpha: f32, shadow_a: f32, round_r: f32, stroke_a: f32) -> Option<Self> {
+        if alpha <= 0.004 { return None; }
+        let qy0 = (q.tl.1.min(q.tr.1).floor() as i32).max(0);
+        let qy1 = (q.bl.1.max(q.br.1).ceil() as i32).min(h_limit - 1);
+        if qy1 < qy0 { return None; }
+        Some(FxLayer {
+            kind: FxLayerKind::Quad { content, round_r, stroke_a },
+            q, feat_w, feat_h, alpha, shadow_a, qy0, qy1,
+        })
+    }
+    fn line(a: (f32, f32), b: (f32, f32), col: (u8, u8, u8), half_w: f32, alpha: f32) -> Option<Self> {
+        if alpha <= 0.004 { return None; }
+        Some(FxLayer {
+            kind: FxLayerKind::Line { a, b, col, half_w },
+            q: Quad4 { tl: a, tr: b, br: b, bl: a },
+            feat_w: 1.0, feat_h: 1.0, alpha, shadow_a: 0.0,
+            qy0: a.1.min(b.1).floor() as i32, qy1: a.1.max(b.1).ceil() as i32,
+        })
+    }
+}
+
+/// 抗锯齿线段（SDF 距离场，半宽 half_w，颜色直接 source-over 到预乘缓冲），裁剪到 [y_lo, y_hi] 行带。
+unsafe fn fx_seg_sdf_band(bp: usize, w: i32, h: i32, ax: f32, ay: f32, bx: f32, by: f32,
+                          half_w: f32, r: u8, g: u8, b: u8, alpha: f32, y_lo: i32, y_hi: i32) {
+    if alpha <= 0.003 { return; }
+    let pad = half_w + 1.5;
+    let x0 = (ax.min(bx) - pad).floor().max(0.0) as i32;
+    let x1 = (ax.max(bx) + pad).ceil().min(w as f32 - 1.0) as i32;
+    let yy0 = ((ay.min(by) - pad).floor() as i32).max(y_lo).max(0);
+    let yy1 = ((ay.max(by) + pad).ceil() as i32).min(y_hi).min(h - 1);
+    if x1 < x0 || yy1 < yy0 { return; }
+    let dx = bx - ax;
+    let dy = by - ay;
+    let l2 = (dx * dx + dy * dy).max(1e-6);
+    for py in yy0..=yy1 {
+        let fy = py as f32 + 0.5;
+        for px in x0..=x1 {
+            let fx = px as f32 + 0.5;
+            let t = (((fx - ax) * dx + (fy - ay) * dy) / l2).clamp(0.0, 1.0);
+            let qx = ax + t * dx - fx;
+            let qy = ay + t * dy - fy;
+            let cov = (half_w + 0.5 - (qx * qx + qy * qy).sqrt()).clamp(0.0, 1.0);
+            if cov > 0.01 {
+                fx_blend_ptr((bp as *mut u8).add(py_idx(w, px, py)), r, g, b, alpha * cov);
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn fx_mix8(a: u8, b: u8, t: f32) -> u8 {
+    (a as f32 + (b as f32 - a as f32) * t).round().clamp(0.0, 255.0) as u8
+}
+
+/// 单图层四边形内容光栅：逐行求凸四边形精确 x 区间 + 行列式解析反解 (ug, vv) 沿行线性递增。
+/// 支持任意旋转/错切四边形（不像旧列索引只覆盖顶边 x 跨度），只在 [y_lo, y_hi] 行带内写像素。
+unsafe fn fx_layer_quad_rows(bp: usize, w: i32, h: i32, sp: *const u8, sw: i32, sh: i32,
+                             l: &FxLayer, content: FxQuadContent, round_r: f32, y_lo: i32, y_hi: i32) {
+    let q = &l.q;
+    let ex_x = q.tr.0 - q.tl.0;
+    let ex_y = q.tr.1 - q.tl.1;
+    let ey_x = q.bl.0 - q.tl.0;
+    let ey_y = q.bl.1 - q.tl.1;
+    let det = ex_x * ey_y - ex_y * ey_x;
+    if det.abs() < 4.0 { return; }
+    let inv_det = 1.0 / det;
+    let dug_dx = ey_y * inv_det;
+    let dvv_dx = -ex_y * inv_det;
+    let alpha = l.alpha.min(1.0);
+    let edges = [(q.tl, q.tr), (q.tr, q.br), (q.br, q.bl), (q.bl, q.tl)];
+    let y_lo = y_lo.max(0).max(l.qy0 - 2);
+    let y_hi = y_hi.min(h - 1).min(l.qy1 + 2);
+    if y_hi < y_lo { return; }
+    let fw = l.feat_w.max(1.0);
+    let fh = l.feat_h.max(1.0);
+    for py in y_lo..=y_hi {
+        let fy = py as f32 + 0.5;
+        let mut rx0 = f32::MAX;
+        let mut rx1 = f32::MIN;
+        for (a, b) in edges {
+            if (a.1 <= fy && b.1 > fy) || (b.1 <= fy && a.1 > fy) {
+                let ix = a.0 + (fy - a.1) * (b.0 - a.0) / (b.1 - a.1);
+                if ix < rx0 { rx0 = ix; }
+                if ix > rx1 { rx1 = ix; }
+            }
+        }
+        if rx0 > rx1 { continue; }
+        let xs = (rx0.ceil() as i32).max(0);
+        let xe = ((rx1 - 1.0).floor() as i32).min(w - 1);
+        if xe < xs { continue; }
+        let row_base = (bp as *mut u8).add(py as usize * w as usize * 4);
+        let dx = xs as f32 + 0.5 - q.tl.0;
+        let dy = fy - q.tl.1;
+        let mut ug = (dx * ey_y - dy * ey_x) * inv_det;
+        let mut vv = (ex_x * dy - ex_y * dx) * inv_det;
+        for px in xs..=xe {
+            let u = ug;
+            let v = vv;
+            ug += dug_dx;
+            vv += dvv_dx;
+            if u < -0.02 || u > 1.02 || v < -0.02 || v > 1.02 { continue; }
+            if round_r > 0.0 {
+                let lx = u * fw;
+                let ly = v * fh;
+                let interior = lx > round_r + 1.0 && lx < fw - round_r - 1.0
+                    && ly > round_r + 1.0 && ly < fh - round_r - 1.0;
+                if !interior {
+                    let cc = fx_corner_cov(lx, ly, fw, fh, round_r);
+                    if cc <= 0.01 { continue; }
+                    if cc < 0.999 {
+                        if let FxQuadContent::Sub { u0, v0, u1, v1 } = content {
+                            let (r, g, b) = fx_sample_ptr(sp, sw, sh, u0 + u * (u1 - u0), v0 + v * (v1 - v0));
+                            fx_blend_ptr(row_base.add(px as usize * 4), r, g, b, alpha * cc);
+                        }
+                        continue;
+                    }
+                }
+            }
+            let p = row_base.add(px as usize * 4);
+            match content {
+                FxQuadContent::Sub { u0, v0, u1, v1 } => {
+                    let su = u0 + u * (u1 - u0);
+                    let sv = v0 + v * (v1 - v0);
+                    let (r, g, b) = fx_sample_ptr(sp, sw, sh, su, sv);
+                    fx_blend_ptr(p, r, g, b, alpha);
+                }
+                FxQuadContent::PaperBack => {
+                    let lx = u * fw;
+                    let ly = v * fh;
+                    let slope = fh / fw;
+                    let norm = (1.0 + slope * slope).sqrt();
+                    let d1 = (ly - slope * lx).abs() / norm;
+                    let d2 = (ly - (fh - slope * lx)).abs() / norm;
+                    let dc = (1.4 - d1.min(d2)).clamp(0.0, 1.0);
+                    let mut r = fx_mix8(233, 194, dc);
+                    let mut g = fx_mix8(233, 194, dc);
+                    let mut b = fx_mix8(238, 203, dc);
+                    let cd = (ly - 5.0).abs().min((ly - (fh - 5.0)).abs());
+                    if cd < 1.2 && (lx as i32).rem_euclid(11) < 6 {
+                        let k = (1.2 - cd) / 1.2 * 0.85;
+                        r = fx_mix8(r, 178, k); g = fx_mix8(g, 178, k); b = fx_mix8(b, 188, k);
+                    }
+                    fx_blend_ptr(p, r, g, b, alpha);
+                }
+                FxQuadContent::SlatBack => {
+                    // 浅灰白纸背 + 细浅灰内框 + 居中镂空小菱形（与折纸封蜡印记同族，避免大面积深色块）
+                    let lx = u * fw;
+                    let ly = v * fh;
+                    let edge_d = lx.min(fw - lx).min(ly.min(fh - ly));
+                    let inset = (fw * 0.08).max(6.0);
+                    let bw_half = (fw * 0.011).max(0.8);
+                    let bcov = (bw_half + 0.5 - (edge_d - inset).abs()).clamp(0.0, 1.0) * 0.85;
+                    let mut r = fx_mix8(242, 206, bcov);
+                    let mut g = fx_mix8(242, 206, bcov);
+                    let mut b = fx_mix8(246, 216, bcov);
+                    let l1 = (lx - fw * 0.5).abs() + (ly - fh * 0.5).abs();
+                    let r_out = (fw * 0.085).max(7.0);
+                    let r_in = r_out * 0.52;
+                    let dcov = ((r_out - l1) / 1.6).clamp(0.0, 1.0)
+                        * ((l1 - r_in) / 1.6).clamp(0.0, 1.0);
+                    if dcov > 0.0 {
+                        r = fx_mix8(r, 58, dcov);
+                        g = fx_mix8(g, 58, dcov);
+                        b = fx_mix8(b, 68, dcov);
+                    }
+                    fx_blend_ptr(p, r, g, b, alpha);
+                }
+            }
+        }
+    }
+}
+
+/// 统一按画家算法顺序把图层画进预乘缓冲：4 个 scoped 线程各自负责一段不重叠水平行带，行带内自底向上合成，
+/// 翻页叠压/阴影/描边顺序与原型一致，且全程无 GDI AlphaBlend 开销。
+unsafe fn fx_draw_layers(buf: &mut [u8], w: i32, h: i32, src: &[u8], sw: i32, sh: i32, layers: &[FxLayer]) {
+    if layers.is_empty() || w <= 0 || h <= 0 { return; }
+    let mut min_y = h;
+    let mut max_y = -1;
+    for l in layers {
+        min_y = min_y.min(l.qy0 - 40);
+        max_y = max_y.max(l.qy1 + 40);
+    }
+    min_y = min_y.max(0);
+    max_y = max_y.min(h - 1);
+    if max_y < min_y { return; }
+    let bp = buf.as_mut_ptr() as usize;
+    let sp = src.as_ptr() as usize;
+    std::thread::scope(|s| {
+        let span = (max_y - min_y + 1).max(4);
+        let q = (span / 4).max(1);
+        for b in 0..4i32 {
+            let r0 = min_y + b * q;
+            let r1 = if b == 3 { max_y } else { (min_y + (b + 1) * q - 1).min(max_y) };
+            if r0 > r1 { continue; }
+            s.spawn(move || unsafe {
+                for l in layers {
+                    match l.kind {
+                        FxLayerKind::Line { a, b, col, half_w } => {
+                            fx_seg_sdf_band(bp, w, h, a.0, a.1, b.0, b.1, half_w, col.0, col.1, col.2, l.alpha, r0, r1);
+                        }
+                        FxLayerKind::Quad { content, round_r, stroke_a } => {
+                            if l.shadow_a > 0.003 {
+                                fx_quad_shadow_band(bp, w, h, &l.q, l.shadow_a, r0, r1);
+                            }
+                            fx_layer_quad_rows(bp, w, h, sp as *const u8, sw, sh, l, content, round_r, r0, r1);
+                            if stroke_a > 0.004 {
+                                for (pa, pb) in [(l.q.tl, l.q.tr), (l.q.tr, l.q.br), (l.q.br, l.q.bl), (l.q.bl, l.q.tl)] {
+                                    fx_seg_sdf_band(bp, w, h, pa.0, pa.1, pb.0, pb.1, 0.7, 23, 23, 26,
+                                        stroke_a * l.alpha, r0, r1);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// 折纸：三折纸包弹出，顶折/底折沿铰链依次 3D 翻开（背朝镜头时露出浅灰纸背），末段折痕一闪即隐并精确覆盖整窗。
+fn fx_origami_layers(w: i32, h: i32, sw: i32, sh: i32,
+                     ix: f32, iy: f32, tx: f32, ty: f32, tw: f32, th: f32,
+                     t: f32, alpha_mul: f32) -> Vec<FxLayer> {
+    let mut out: Vec<FxLayer> = Vec::with_capacity(6);
+    if t < 0.0 || alpha_mul <= 0.003 { return out; }
+    let u = (t / FX_ORIGAMI_DUR).clamp(0.0, 1.0);
+    let tcx = tx + tw * 0.5;
+    let tcy = ty + th * 0.5;
+    let e_pos = fx_ease_quart(fx_seg(u, 0.0, 0.78));
+    let cx = lerp(ix, tcx, e_pos);
+    let cy = lerp(iy, tcy, e_pos) - (e_pos * std::f32::consts::PI).sin() * 20.0;
+    let scale_e = fx_ease_cubic(fx_seg(u, 0.0, 0.72));
+    let bw = lerp(58.0, tw, scale_e) * (1.0 + 0.018 * (fx_seg(u, 0.72, 1.0) * std::f32::consts::PI).sin());
+    let bh = lerp(38.0, th * FX_F_MID, scale_e);
+    let b_len1 = lerp(36.0, th * FX_F_TOP, scale_e);
+    let b_len3 = lerp(36.0, th * (1.0 - FX_F_TOP - FX_F_MID), scale_e);
+    let tilt = lerp(-0.25, 0.0, fx_ease_cubic(fx_seg(u, 0.0, 0.88)));
+    let (st, ct) = tilt.sin_cos();
+    let rot_pt = |x: f32, y: f32| -> (f32, f32) {
+        let dx = x - cx;
+        let dy = y - cy;
+        (cx + dx * ct - dy * st, cy + dx * st + dy * ct)
+    };
+    let th1 = std::f32::consts::PI * (1.0 - fx_ease_inout_cubic(fx_seg(u, 0.12, 0.70)));
+    let th3 = std::f32::consts::PI * (1.0 - fx_ease_inout_cubic(fx_seg(u, 0.24, 0.84)));
+    let yaw1 = lerp(0.85, 0.0, fx_seg(u, 0.12, 0.70));
+    let yaw3 = lerp(-0.85, 0.0, fx_seg(u, 0.24, 0.84));
+    let away1 = (th1.sin() * yaw1 * b_len1, -th1.cos() * b_len1);
+    let away3 = (th3.sin() * yaw3 * b_len3, th3.cos() * b_len3);
+
+    let q_top = Quad4 {
+        tl: rot_pt(cx - bw * 0.5 + away1.0, cy - bh * 0.5 + away1.1),
+        tr: rot_pt(cx + bw * 0.5 + away1.0, cy - bh * 0.5 + away1.1),
+        br: rot_pt(cx + bw * 0.5, cy - bh * 0.5),
+        bl: rot_pt(cx - bw * 0.5, cy - bh * 0.5),
+    };
+    let q_bot = Quad4 {
+        tl: rot_pt(cx - bw * 0.5, cy + bh * 0.5),
+        tr: rot_pt(cx + bw * 0.5, cy + bh * 0.5),
+        br: rot_pt(cx + bw * 0.5 + away3.0, cy + bh * 0.5 + away3.1),
+        bl: rot_pt(cx - bw * 0.5 + away3.0, cy + bh * 0.5 + away3.1),
+    };
+    let q_mid = Quad4 {
+        tl: rot_pt(cx - bw * 0.5, cy - bh * 0.5),
+        tr: rot_pt(cx + bw * 0.5, cy - bh * 0.5),
+        br: rot_pt(cx + bw * 0.5, cy + bh * 0.5),
+        bl: rot_pt(cx - bw * 0.5, cy + bh * 0.5),
+    };
+    let top_front = th1 <= std::f32::consts::FRAC_PI_2;
+    let bot_front = th3 <= std::f32::consts::FRAC_PI_2;
+    let f_bot = 1.0 - FX_F_TOP - FX_F_MID;
+
+    let mk_panel = |q: Quad4, is_front_slice: bool, which: u8, sh_a: f32| -> Option<FxLayer> {
+        let hh = ((q.bl.0 - q.tl.0).powi(2) + (q.bl.1 - q.tl.1).powi(2)).sqrt();
+        if hh < 3.0 {
+            return FxLayer::line(q.tl, q.tr, (141, 141, 150), 1.2, alpha_mul);
+        }
+        let (frac, v0, v1) = match which {
+            0 => (FX_F_TOP, 0.0, FX_F_TOP),
+            1 => (FX_F_MID, FX_F_TOP, FX_F_TOP + FX_F_MID),
+            _ => (f_bot, FX_F_TOP + FX_F_MID, 1.0),
+        };
+        let content = if is_front_slice {
+            FxQuadContent::Sub { u0: 0.0, v0, u1: 1.0, v1 }
+        } else {
+            FxQuadContent::PaperBack
+        };
+        FxLayer::quad(h, q, content, sw as f32, (sh as f32 * frac).max(1.0),
+            alpha_mul, sh_a * alpha_mul, 0.0, 0.42)
+    };
+
+    if !top_front { if let Some(l) = mk_panel(q_top, false, 0, 0.12) { out.push(l); } }
+    if !bot_front { if let Some(l) = mk_panel(q_bot, false, 2, 0.12) { out.push(l); } }
+    if let Some(l) = mk_panel(q_mid, true, 1, if u < 0.5 { 0.22 } else { 0.16 }) { out.push(l); }
+    if top_front { if let Some(l) = mk_panel(q_top, true, 0, 0.18) { out.push(l); } }
+    if bot_front { if let Some(l) = mk_panel(q_bot, true, 2, 0.18) { out.push(l); } }
+
+    // 展开后短暂残留两道极浅折痕（先淡入再淡出，初始严格为 0）
+    let crease_a = 0.22 * fx_seg(u, 0.68, 0.78) * (1.0 - fx_seg(u, 0.80, 0.96));
+    if crease_a > 0.005 {
+        for hy in [ty + th * FX_F_TOP, ty + th * (FX_F_TOP + FX_F_MID)] {
+            if let Some(l) = FxLayer::line((tx + 2.0, hy), (tx + tw - 2.0, hy), (23, 23, 26), 0.6, crease_a * alpha_mul) {
+                out.push(l);
+            }
+        }
+    }
+    // 末段精确整窗覆盖（与真窗像素对齐零跳变）
+    let win_a = fx_seg(u, 0.88, 1.0);
+    let full_q = Quad4 { tl: (tx, ty), tr: (tx + tw, ty), br: (tx + tw, ty + th), bl: (tx, ty + th) };
+    if let Some(l) = FxLayer::quad(h, full_q, FxQuadContent::Sub { u0: 0.0, v0: 0.0, u1: 1.0, v1: 1.0 },
+        tw, th, win_a * alpha_mul, 0.24 * win_a * alpha_mul, 8.0, 0.0) {
+        out.push(l);
+    }
+    out
+}
+
+unsafe fn fx_draw_origami(buf: &mut [u8], w: i32, h: i32, src: &[u8], sw: i32, sh: i32,
+                          ix: f32, iy: f32, tx: f32, ty: f32, tw: f32, th: f32, t: f32, alpha_mul: f32) {
+    let layers = fx_origami_layers(w, h, sw, sh, ix, iy, tx, ty, tw, th, t, alpha_mul);
+    fx_draw_layers(buf, w, h, src, sw, sh, &layers);
+}
+
+/// 百叶：窗口竖切 8 片，浅灰纸背叶片扇形飞出，从左到右波浪式翻转 180° 露出对应窗口切片并合拢。
+fn fx_blinds_layers(w: i32, h: i32, sw: i32, sh: i32,
+                    ix: f32, iy: f32, tx: f32, ty: f32, tw: f32, th: f32,
+                    t: f32, alpha_mul: f32) -> Vec<FxLayer> {
+    let mut out: Vec<FxLayer> = Vec::with_capacity(10);
+    if t < 0.0 || alpha_mul <= 0.003 { return out; }
+    let u = (t / FX_BLINDS_DUR).clamp(0.0, 1.0);
+    let n_slat = 8usize;
+    let fan = 1.0 - fx_ease_inout_cubic(fx_seg(u, 0.10, 0.86));
+    let gap = lerp(4.5, 0.0, fx_ease_cubic(fx_seg(u, 0.52, 0.94)));
+    let tcx = tx + tw * 0.5;
+    let tcy = ty + th * 0.5;
+    for i in 0..n_slat {
+        let st_i = i as f32 * 0.028;
+        let ex = fx_ease_quart(fx_seg(u, st_i * 0.6, 0.80 + st_i * 0.4));
+        let tcx_i = tx + (i as f32 + 0.5) * (tw / n_slat as f32);
+        let cpx = lerp(ix, tcx, 0.42);
+        let cpy = iy.min(tcy) - 66.0;
+        let iu = 1.0 - ex;
+        let bx = iu * iu * ix + 2.0 * iu * ex * cpx + ex * ex * tcx_i;
+        let by = iu * iu * iy + 2.0 * iu * ex * cpy + ex * ex * tcy;
+        let cx = bx;
+        let cy = by + (i as f32 - (n_slat as f32 - 1.0) * 0.5) * 10.5 * fan;
+        let w_base = (tw / n_slat as f32) * lerp(0.62, 1.0, fx_ease_cubic(fx_seg(u, 0.0, 0.72)));
+        let h_s = th * lerp(0.30, 1.0, fx_ease_back(fx_seg(u, st_i * 0.5, 0.80 + st_i * 0.4), 0.85));
+        let ang = (i as f32 - (n_slat as f32 - 1.0) * 0.5) * 0.058 * fan;
+        let phi = fx_seg(u, 0.12 + i as f32 * 0.036, 0.50 + i as f32 * 0.036) * std::f32::consts::PI;
+        let is_back = phi.cos() >= 0.0;
+        // 正面阶段用 π-phi 作投影角：源左缘始终映射到屏幕左侧，不镜像文字
+        let proj_phi = if is_back { phi } else { std::f32::consts::PI - phi };
+        let hw = ((w_base - gap * 0.5).max(2.0)) * 0.5;
+        let hh = h_s * 0.5;
+        let f = 420.0f32;
+        let local = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)];
+        let mut pts = [(0.0f32, 0.0f32); 4];
+        let (sa, ca) = ang.sin_cos();
+        for (k, (lx, ly)) in local.iter().enumerate() {
+            let rx = lx * proj_phi.cos();
+            let rz = lx * proj_phi.sin();
+            let s = f / (f - rz * 1.35).max(60.0);
+            let px = rx * s;
+            let py = ly * s;
+            pts[k] = (cx + px * ca - py * sa, cy + px * sa + py * ca);
+        }
+        let q = Quad4 { tl: pts[0], tr: pts[1], br: pts[2], bl: pts[3] };
+        if phi.cos().abs() < 0.06 {
+            let mx_top = (pts[0].0 + pts[1].0) * 0.5;
+            let mx_bot = (pts[3].0 + pts[2].0) * 0.5;
+            if let Some(l) = FxLayer::line((mx_top, cy - hh), (mx_bot, cy + hh), (130, 130, 140), 1.0, alpha_mul) {
+                out.push(l);
+            }
+            continue;
+        }
+        let content = if is_back {
+            FxQuadContent::SlatBack
+        } else {
+            FxQuadContent::Sub { u0: i as f32 / n_slat as f32, v0: 0.0, u1: (i + 1) as f32 / n_slat as f32, v1: 1.0 }
+        };
+        if let Some(l) = FxLayer::quad(h, q, content, sw as f32 / n_slat as f32, sh as f32,
+            alpha_mul, 0.055 * alpha_mul, 0.0, 0.0) {
+            out.push(l);
+        }
+    }
+    let win_a = fx_seg(u, 0.86, 0.99);
+    let full_q = Quad4 { tl: (tx, ty), tr: (tx + tw, ty), br: (tx + tw, ty + th), bl: (tx, ty + th) };
+    if let Some(l) = FxLayer::quad(h, full_q, FxQuadContent::Sub { u0: 0.0, v0: 0.0, u1: 1.0, v1: 1.0 },
+        tw, th, win_a * alpha_mul, 0.24 * win_a * alpha_mul, 8.0, 0.0) {
+        out.push(l);
+    }
+    out
+}
+
+unsafe fn fx_draw_blinds(buf: &mut [u8], w: i32, h: i32, src: &[u8], sw: i32, sh: i32,
+                         ix: f32, iy: f32, tx: f32, ty: f32, tw: f32, th: f32, t: f32, alpha_mul: f32) {
+    let layers = fx_blinds_layers(w, h, sw, sh, ix, iy, tx, ty, tw, th, t, alpha_mul);
+    fx_draw_layers(buf, w, h, src, sw, sh, &layers);
+}
+
+/// 计算当前时刻飞行物（含投影/残影/粒子/圆环）在 DIB 本地坐标系中的紧凑外接矩形。
+/// 每帧只清理、预乘并提交这块矩形（`UpdateLayeredWindow` 支持 `pptSrc` 子区域 + 动态 `psize`），
+/// 前半段动画的飞行物往往只有图标的几十像素到半个窗口大，避免每帧搬运整块大画布。
+unsafe fn fx_dirty_rect(run: &FxRun, t: f32) -> (i32, i32, i32, i32) {
+    let mut x0 = f32::MAX;
+    let mut y0 = f32::MAX;
+    let mut x1 = f32::MIN;
+    let mut y1 = f32::MIN;
+    let mut add = |ax: f32, ay: f32, bx: f32, by: f32| {
+        x0 = x0.min(ax); y0 = y0.min(ay);
+        x1 = x1.max(bx); y1 = y1.max(by);
+    };
+    let ix = run.src_x - run.bbox.left as f32;
+    let iy = run.src_y - run.bbox.top as f32;
+    let tx = (run.rc.left - run.bbox.left) as f32;
+    let ty = (run.rc.top - run.bbox.top) as f32;
+    let tw = (run.rc.right - run.rc.left) as f32;
+    let th = (run.rc.bottom - run.rc.top) as f32;
+    let alpha_mul = if run.preview {
+        let fly_dur = if run.mode == 3 { FX_ORIGAMI_DUR } else { 560.0 };
+        if t > fly_dur + 650.0 { (1.0 - (t - fly_dur - 650.0) / 200.0).clamp(0.0, 1.0) } else { 1.0 }
+    } else { 1.0 };
+    if alpha_mul > 0.003 {
+        match run.mode {
+            1 => {
+                let raw_u = (t / 560.0).clamp(0.0, 1.0);
+                let u_main = if raw_u <= 0.80 {
+                    (raw_u / 0.80) * 0.94
+                } else {
+                    0.94 + fx_ease_back((raw_u - 0.80) / 0.20, 1.1) * 0.06
+                };
+                let g = fx_genie_geo(u_main, ix, iy, tx, ty, tw, th);
+                for i in 0..=48 {
+                    let hw = g.ws[i] * 0.5 + 30.0;
+                    add(g.xs[i] - hw, g.ys[i] - 16.0, g.xs[i] + hw, g.ys[i] + 26.0);
+                }
+            }
+            2 => {
+                let (_, _, cur_u) = fx_spatial_quad_at(t, ix, iy, tx + tw * 0.5, ty + th * 0.5, tw, th);
+                let gh_fade = (1.0 - fx_seg(cur_u, 0.28, 0.48)) * (1.0 - cur_u);
+                let quads: &[(f32, bool)] = &[(t, true), (t - 42.0, gh_fade > 0.005), (t - 84.0, gh_fade > 0.005)];
+                for &(tt, inc) in quads {
+                    if !inc { continue; }
+                    let (q, _, _) = fx_spatial_quad_at(tt.max(0.0), ix, iy, tx + tw * 0.5, ty + th * 0.5, tw, th);
+                    for &(px, py) in &[q.tl, q.tr, q.bl, q.br] {
+                        add(px - 44.0, py - 44.0, px + 44.0, py + 44.0);
+                    }
+                }
+                let ring_u = fx_seg(t, 0.0, 420.0);
+                if ring_u > 0.0 && ring_u < 1.0 {
+                    let r = 24.0 + fx_ease_cubic(ring_u) * 180.0 + 8.0;
+                    add(ix - r, iy - r, ix + r, iy + r);
+                }
+            }
+            3 => {
+                for l in fx_origami_layers(run.w, run.h, run.sw, run.sh, ix, iy, tx, ty, tw, th, t, alpha_mul) {
+                    let m = if l.shadow_a > 0.003 { 46.0 } else { 10.0 };
+                    for &(px, py) in &[l.q.tl, l.q.tr, l.q.bl, l.q.br] {
+                        add(px - m, py - m, px + m, py + m);
+                    }
+                }
+            }
+            _ => {
+                for l in fx_blinds_layers(run.w, run.h, run.sw, run.sh, ix, iy, tx, ty, tw, th, t, alpha_mul) {
+                    let m = if l.shadow_a > 0.003 { 46.0 } else { 10.0 };
+                    for &(px, py) in &[l.q.tl, l.q.tr, l.q.bl, l.q.br] {
+                        add(px - m, py - m, px + m, py + m);
+                    }
+                }
+            }
+        }
+    }
+    if x0 > x1 || y0 > y1 {
+        return (0, 0, 4, 4);
+    }
+    let lx0 = (x0.floor() as i32).clamp(0, run.w.saturating_sub(2).max(0));
+    let ly0 = (y0.floor() as i32).clamp(0, run.h.saturating_sub(2).max(0));
+    let lx1 = (x1.ceil() as i32 + 1).clamp(lx0 + 2, run.w.max(2));
+    let ly1 = (y1.ceil() as i32 + 1).clamp(ly0 + 2, run.h.max(2));
+    (lx0, ly0, lx1.min(run.w), ly1.min(run.h))
+}
+
+/// 离屏/真机共用的帧绘制；`present=true` 时只预乘并提交当前飞行物的紧凑子矩形（ulw 由本渲染线程拥有）。
+unsafe fn fx_render_into(run: &mut FxRun, ulw: HWND, present: bool) -> bool {
+    let t = (now_s() - run.t0) * 1000.0;
+    let fly_dur = match run.mode { 3 => FX_ORIGAMI_DUR as f64, _ => 560.0 };
+    if !run.preview {
+        if run.hwnd.is_invalid() || !IsWindow(run.hwnd).as_bool() || !IsWindowVisible(run.hwnd).as_bool() {
+            fx_log(&format!("abort t={:.0}ms reason=window_gone", t));
+            return true;
+        }
+        // 真窗口在动画期间停放在 (-20000,-20000)（WS_VISIBLE 保持为 true），位置固定用捕获时的 run.rc，
+        // 不再读取它的屏幕外实时矩形来比较位移；由 worker 检查它有没有自己跑回屏幕。
+        if t >= fly_dur {
+            fx_log(&format!("done mode={} t={:.0}ms", run.mode, t));
+            return true;
+        }
+    } else if t >= fly_dur + 850.0 {
+        return true;
+    }
+    let tf32 = t as f32;
+    let alpha_mul = if run.preview && t > fly_dur + 650.0 {
+        (1.0 - (tf32 - fly_dur as f32 - 650.0) / 200.0).clamp(0.0, 1.0)
+    } else { 1.0 };
+    let cur_d = fx_dirty_rect(run, tf32);
+    // ULW 窗口位置尺寸固定在整个画布 bbox，不做逐帧 SetWindowPos/缩窗（缩窗会丢窗外内容并增加 DWM 抖动）。
+    // 缓冲只清「上一帧 dirty ∪ 当前 dirty」并外扩 8px，提交整窗 UpdateLayeredWindow（实测 ~1ms），无残留无裁剪。
+    let (ux0, uy0, ux1, uy1) = if let Some((px0, py0, px1, py1)) = run.prev_dirty {
+        (cur_d.0.min(px0), cur_d.1.min(py0), cur_d.2.max(px1), cur_d.3.max(py1))
+    } else { cur_d };
+    let cx0 = (ux0 - 8).max(0).min(run.w - 1);
+    let cy0 = (uy0 - 8).max(0).min(run.h - 1);
+    let cx1 = (ux1 + 8).min(run.w).max(cx0 + 1);
+    let cy1 = (uy1 + 8).min(run.h).max(cy0 + 1);
+    let clear_r = (cx0, cy0, cx1.min(run.w), cy1.min(run.h));
+    fx_compose_frame(run, tf32, alpha_mul, run.clean.is_some() && !present, if present { Some(clear_r) } else { None });
+    run.prev_dirty = Some(cur_d);
+    if present && !run.preview {
+        let milestones = [40.0f32, 100.0, 170.0, 240.0, 310.0, 380.0, 450.0, 520.0, 560.0, 576.0];
+        if run.dump_next < milestones.len() && tf32 >= milestones[run.dump_next] {
+            if let Ok(dir) = std::env::var("PIPIE_FX_DUMP_DIR") {
+                if !dir.is_empty() {
+                    let (w, h, mode, idx, t_snap) = (run.w, run.h, run.mode, run.dump_next, tf32);
+                    let raw: Vec<u8> = std::slice::from_raw_parts(run.dib_bits, (w as usize * h as usize) * 4).to_vec();
+                    std::thread::spawn(move || {
+                        let mut out = vec![255u8; (w as usize * h as usize) * 4];
+                        for (o, s) in out.chunks_exact_mut(4).zip(raw.chunks_exact(4)) {
+                            let inv = 255 - s[3] as u32;
+                            for c in 0..3 { o[c] = (s[c] as u32 + 90 * inv / 255).min(255) as u8; }
+                            o[3] = 255;
+                        }
+                        let _ = std::fs::create_dir_all(&dir);
+                        save_bmp(&format!("{}\\m{}_{:02}_{:.0}ms.bmp", dir, mode, idx, t_snap), &out, w, h);
+                    });
+                }
+            }
+            run.dump_next += 1;
+        }
+    }
+    if present && !ulw.is_invalid() {
+        // 缓冲本身即预乘格式（fx_blend_at 与 GDI AlphaBlend 均直接产出预乘像素），无需再全屏 premultiply
+        let dst = POINT { x: run.bbox.left, y: run.bbox.top };
+        let src_p = POINT { x: 0, y: 0 };
+        let size = SIZE { cx: run.w, cy: run.h };
+        let blend = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: 1 };
+        let _ = UpdateLayeredWindow(ulw, HDC(ptr::null_mut()), Some(&dst), Some(&size),
+            run.dib_dc, Some(&src_p), COLORREF(0), Some(&blend), ULW_ALPHA);
+    }
+    false
+}
+
+/// 把指定时刻的画面合成到 `run.dib_bits`（非预乘 BGRA）。`clear=None` 时整屏清零，`Some` 时只清局部行。
+unsafe fn fx_compose_frame(run: &mut FxRun, t: f32, alpha_mul: f32, with_clean: bool,
+                           clear: Option<(i32, i32, i32, i32)>) {
+    if t < 0.0 || run.dib_bits.is_null() || run.w <= 0 || run.h <= 0 {
+        return;
+    }
+    if let Some((dx0, dy0, dx1, dy1)) = clear {
+        let stride = run.w as usize * 4;
+        let start_off = dx0 as usize * 4;
+        let len = (dx1 - dx0).max(0) as usize * 4;
+        for y in dy0..dy1 {
+            unsafe {
+                std::ptr::write_bytes(run.dib_bits.add(y as usize * stride + start_off), 0, len);
+            }
+        }
+    } else {
+        let n = (run.w as usize * run.h as usize * 4) as usize;
+        std::ptr::write_bytes(run.dib_bits, 0, n);
+    }
+    let n = (run.w as usize * run.h as usize * 4) as usize;
+    let buf = std::slice::from_raw_parts_mut(run.dib_bits, n);
+
+    // 目标矩形内的干净底图覆盖（遮住底下的真窗口）
+    if with_clean {
+        if let Some(c) = &run.clean {
+            let lx0 = (run.rc.left.max(run.bbox.left).max(c.x0) - run.bbox.left) as usize;
+            let lx1 = (run.rc.right.min(run.bbox.right).min(c.x0 + c.w) - run.bbox.left).max(0) as usize;
+            let ly0 = run.rc.top.max(run.bbox.top).max(c.y0) - run.bbox.top;
+            let ly1 = run.rc.bottom.min(run.bbox.bottom).min(c.y0 + c.h) - run.bbox.top;
+            for oy in ly0..ly1 {
+                let sy = (oy + run.bbox.top - c.y0) as usize;
+                if oy < 0 || oy >= run.h || lx0 >= lx1 {
+                    continue;
+                }
+                let src_off = (sy * c.w as usize + (lx0 as i32 + run.bbox.left - c.x0) as usize) * 4;
+                let dst_off = (oy as usize * run.w as usize + lx0) * 4;
+                if src_off + (lx1 - lx0) * 4 <= c.px.len() && dst_off + (lx1 - lx0) * 4 <= buf.len() {
+                    let len = (lx1 - lx0) * 4;
+                    buf[dst_off..dst_off + len].copy_from_slice(&c.px[src_off..src_off + len]);
+                }
+            }
+        }
+    }
+
+    let ix = run.src_x - run.bbox.left as f32;
+    let iy = run.src_y - run.bbox.top as f32;
+    let tx = (run.rc.left - run.bbox.left) as f32;
+    let ty = (run.rc.top - run.bbox.top) as f32;
+    let tw = (run.rc.right - run.rc.left) as f32;
+    let th = (run.rc.bottom - run.rc.top) as f32;
+    match run.mode {
+        1 => fx_draw_genie(buf, run.w, run.h, &run.src_img, run.sw, run.sh, ix, iy, tx, ty, tw, th, t, alpha_mul),
+        2 => fx_draw_spatial(buf, run.w, run.h, &run.src_img, run.sw, run.sh, ix, iy, tx, ty, tw, th, t, alpha_mul),
+        3 => fx_draw_origami(buf, run.w, run.h, &run.src_img, run.sw, run.sh, ix, iy, tx, ty, tw, th, t, alpha_mul),
+        _ => fx_draw_blinds(buf, run.w, run.h, &run.src_img, run.sw, run.sh, ix, iy, tx, ty, tw, th, t, alpha_mul),
+    }
+}
+
+unsafe extern "system" fn openfx_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, w, l),
+    }
+}
+
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(uperiod: u32) -> u32;
+    fn timeEndPeriod(uperiod: u32) -> u32;
+}
+
+/// 递增代次即取消所有正在跑的飞出渲染线程；`FX_GEN == my_gen` 时当前线程才有效。
+static FX_GEN: AtomicU64 = AtomicU64::new(1);
+
+unsafe fn fx_create_ulw_window() -> HWND {
+    let hinst = HINSTANCE(GetModuleHandleW(None).unwrap_or_default().0);
+    let cls: Vec<u16> = wide("RLFly");
+    let _ = RegisterClassW(&WNDCLASSW {
+        lpfnWndProc: Some(openfx_proc),
+        hInstance: hinst,
+        lpszClassName: PCWSTR(cls.as_ptr()),
+        ..Default::default()
+    });
+    let hw = CreateWindowExW(
+        WINDOW_EX_STYLE(
+            WS_EX_LAYERED.0 | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0,
+        ),
+        PCWSTR(cls.as_ptr()),
+        PCWSTR::null(),
+        WS_POPUP,
+        0, 0, 0, 0,
+        HWND(ptr::null_mut()),
+        HMENU(ptr::null_mut()),
+        hinst,
+        None,
+    ).unwrap_or(HWND(ptr::null_mut()));
+    if !hw.is_invalid() {
+        // 分层窗由我们自己画圆角/异形边缘，禁掉 DWM 窗口圆角裁剪
+        let pref: u32 = 1; // DWMWCP_DONOTROUND
+        let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
+            hw, windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(33),
+            &pref as *const u32 as *const c_void, 4);
+    }
+    hw
+}
+
+unsafe fn openfx_ulw_ensure() -> HWND {
+    let old = OPENFX_ULW.load(Ordering::Relaxed);
+    if old != 0 {
+        let hw = HWND(old as *mut c_void);
+        if IsWindow(hw).as_bool() {
+            return hw;
+        }
+    }
+    let hw = fx_create_ulw_window();
+    if !hw.is_invalid() {
+        OPENFX_ULW.store(hw.0 as isize, Ordering::Relaxed);
+    }
+    hw
+}
+
+// ── 目标窗口屏幕外停靠与抓取（彻底解决「真窗先展示一层，再被旧快照盖一层」）──
+// 原理：新窗口 Show 的瞬间（WinEvent EVENT_OBJECT_SHOW）立即 SetWindowPos 移到 (-20000,-20000)。
+//   - 窗口保持 WS_VISIBLE（不触发 WM_SHOWWINDOW 隐藏、不闪任务栏按钮、PrintWindow 抓到的内容与可见时 0% 差异）；
+//   - 桌面落点处露出的是**实时桌面**，飞行层只需画飞行窗口本身（透明背景），无需铺旧快照；
+//   - 动画结束/取消前一刻把真窗口 SetWindowPos 移回 win_rc 并 focus_window，再撤掉 ULW。
+// 安全兜底：所有停靠记录放在全局列表里，超过 5s 未归位会被看门狗自动拉回，退出/取消也会立即归位。
+
+struct FxParkedEntry {
+    hwnd: isize,
+    win_rc: RECT,
+    at: f64,
+    was_visible: bool, // 停靠前是否可见：原本隐藏的窗口恢复时必须回到 SW_HIDE，不能强制弹到桌面
+    had_layered: bool, // 接管前是否自带 WS_EX_LAYERED（还原样式时严格区分）
+    old_alpha: u8,     // 原本就 layered 时的原 alpha
+    cloaked: bool,     // 我们是否给它设了 alpha=0（PrintWindow 不受窗口常量 alpha 影响，但 DWM 桌面合成完全隐形）
+}
+
+fn fx_parked_cell() -> &'static std::sync::Mutex<Vec<FxParkedEntry>> {
+    static CELL: std::sync::OnceLock<std::sync::Mutex<Vec<FxParkedEntry>>> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// 后台已完成停靠与抓帧的结果（hwnd 用 isize 存以便跨线程安全传递）
+struct FxPrepared {
+    hwnd: isize,
+    rc: RECT,
+    win_rc: RECT,
+    src_img: Vec<u8>,
+    sw: i32,
+    sh: i32,
+}
+
+fn fx_prepared_cell() -> &'static std::sync::Mutex<Option<FxPrepared>> {
+    static CELL: std::sync::OnceLock<std::sync::Mutex<Option<FxPrepared>>> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// 取窗口「首次停靠时的原桌面外框矩形」（登记表只在首次插入写 win_rc，后续重停绝不覆盖）。
+/// 所有落点/恢复坐标统一走这里兜底，杜绝把 (-20000,-20000) 停靠坐标写进 home_win。
+unsafe fn fx_origin_rect(hwnd: HWND) -> Option<RECT> {
+    if hwnd.is_invalid() { return None; }
+    let r = fx_parked_cell().lock().ok()
+        .and_then(|list| list.iter().find(|e| e.hwnd == hwnd.0 as isize).map(|e| e.win_rc))?;
+    if r.left > -10000 { Some(r) } else { None }
+}
+
+/// 本轮已被放弃接管（超时/非选中/校验不合格）的窗口黑名单：watch 内所有分支都不再抓它，防「放回→又抓回」乒乓。
+fn fx_ignore_hwnds() -> &'static std::sync::Mutex<std::collections::HashSet<isize>> {
+    static S: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<isize>>> = std::sync::OnceLock::new();
+    S.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn fx_mark_ignore(hwnd: HWND) {
+    if let Ok(mut s) = fx_ignore_hwnds().lock() { s.insert(hwnd.0 as isize); }
+}
+
+fn fx_is_ignored(hwnd: HWND) -> bool {
+    fx_ignore_hwnds().lock().map(|s| s.contains(&(hwnd.0 as isize))).unwrap_or(false)
+}
+
+/// 把窗口移到屏幕外停靠（先 SetWindowPos 再登记，绝不持锁跨进程调用）。
+/// 给停靠窗口设 DWM 层 0 透明度：Chromium / Explorer 收到 WM_SHOWWINDOW 会在本线程本地把窗口移回桌面坐标，
+/// 跨线程 SWP_ASYNCWINDOWPOS 只是排队消息永远排在它后面；有了 alpha=0 它就算短暂在桌面坐标也画不出来。
+/// PrintWindow 抓的是窗口自身绘制内容，不受这个常量 alpha 影响。
+unsafe fn fx_apply_cloak_alpha(hwnd: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{SetLayeredWindowAttributes, LWA_ALPHA};
+    let _ = SetLayeredWindowAttributes(hwnd, windows::Win32::Foundation::COLORREF(0), 0, LWA_ALPHA);
+}
+
+/// 恢复透明度与样式（调用前请先把窗口移回目标桌面坐标，这样变回不透明时已经在落点上了）。
+unsafe fn fx_uncloak_window(hwnd: HWND, had_layered: bool, old_alpha: u8, cloaked: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetLayeredWindowAttributes, LWA_ALPHA, WS_EX_LAYERED,
+    };
+    if !cloaked || hwnd.is_invalid() || !IsWindow(hwnd).as_bool() {
+        return;
+    }
+    if had_layered {
+        let _ = SetLayeredWindowAttributes(hwnd, windows::Win32::Foundation::COLORREF(0), old_alpha, LWA_ALPHA);
+    } else {
+        let _ = SetLayeredWindowAttributes(hwnd, windows::Win32::Foundation::COLORREF(0), 255, LWA_ALPHA);
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_LAYERED.0) != 0 {
+            SetWindowLongW(hwnd, GWL_EXSTYLE, (ex & !WS_EX_LAYERED.0) as i32);
+            let _ = SetWindowPos(hwnd, HWND(ptr::null_mut()), 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS);
+        }
+    }
+}
+
+unsafe fn fx_park_window(hwnd: HWND, win_rc: RECT) {
+    let was_vis = IsWindowVisible(hwnd).as_bool();
+    // ⚠️ 位置移动必须用同步 SetWindowPos（去掉 SWP_ASYNCWINDOWPOS）：
+    // 实测 SWP_ASYNCWINDOWPOS(0x4000) 只是把消息塞进 Chromium UI 线程队列，对方初始化忙时窗口会在
+    // (-1878,10) 等旧坐标原地停留 100ms+（露出 40px 细条）；同步跨进程 SetWindowPos 在后台线程执行
+    // 一次最坏等几十 ms，但返回时窗口已实打实落在 -20000，桌面 0 像素可见。
+    let _ = SetWindowPos(hwnd, HWND(ptr::null_mut()), -20000, -20000, 0, 0,
+        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    use windows::Win32::UI::WindowsAndMessaging::{GetLayeredWindowAttributes, WS_EX_LAYERED};
+    let mut need_cloak = false;
+    if let Ok(mut list) = fx_parked_cell().lock() {
+        let key = hwnd.0 as isize;
+        if let Some(e) = list.iter_mut().find(|e| e.hwnd == key) {
+            e.at = now_s(); // 保留首次停靠时的 win_rc 与 was_visible（原地坐标不变）
+            need_cloak = e.cloaked;
+        } else {
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            let had_layered = (ex & WS_EX_LAYERED.0) != 0;
+            let mut old_alpha = 255u8;
+            if had_layered {
+                let _ = GetLayeredWindowAttributes(hwnd, None, Some(&mut old_alpha), Some(std::ptr::null_mut()));
+            }
+            list.push(FxParkedEntry {
+                hwnd: key, win_rc, at: now_s(), was_visible: was_vis,
+                had_layered, old_alpha, cloaked: true,
+            });
+            need_cloak = true;
+        }
+    }
+    if need_cloak {
+        // 每次都校验 WS_EX_LAYERED 还在（防目标程序自己改回非 layered 导致 alpha=0 失效）并补 alpha=0
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_LAYERED.0) == 0 {
+            SetWindowLongW(hwnd, GWL_EXSTYLE, (ex | WS_EX_LAYERED.0) as i32);
+            let _ = SetWindowPos(hwnd, HWND(ptr::null_mut()), 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
+        fx_apply_cloak_alpha(hwnd);
+        let _ = SetWindowPos(hwnd, HWND(ptr::null_mut()), -20000, -20000, 0, 0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        fx_apply_cloak_alpha(hwnd);
+    }
+}
+
+/// 把停靠窗口恢复原外框坐标并恢复其原本的可见性（不抢焦点），从停靠登记表移除。
+unsafe fn fx_restore_parked(hwnd: HWND, win_rc: RECT, vis_default: bool) {
+    if hwnd.is_invalid() || !IsWindow(hwnd).as_bool() {
+        return;
+    }
+    let (was_vis, hl, oa, ck) = fx_parked_cell().lock().ok()
+        .and_then(|list| list.iter().find(|e| e.hwnd == hwnd.0 as isize)
+            .map(|e| (e.was_visible, e.had_layered, e.old_alpha, e.cloaked)))
+        .unwrap_or((vis_default, false, 255, false));
+    if was_vis {
+        let _ = SetWindowPos(hwnd, HWND(ptr::null_mut()), win_rc.left, win_rc.top, 0, 0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    } else {
+        let _ = SetWindowPos(hwnd, HWND(ptr::null_mut()), win_rc.left, win_rc.top, 0, 0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    }
+    fx_uncloak_window(hwnd, hl, oa, ck);
+    if was_vis {
+        let _ = SetWindowPos(hwnd, HWND(ptr::null_mut()), win_rc.left, win_rc.top, 0, 0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    } else {
+        // 原本就是隐藏的（SW_HIDE 启动或子辅助窗口）：先移回原位再恢复隐藏，绝不亮在桌面
+        let _ = SetWindowPos(hwnd, HWND(ptr::null_mut()), win_rc.left, win_rc.top, 0, 0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    if let Ok(mut list) = fx_parked_cell().lock() {
+        let key = hwnd.0 as isize;
+        list.retain(|e| e.hwnd != key);
+    }
+}
+
+/// 强制把窗口放回 `win_rc` 并显示（用于选中的目标窗口动画结束/超时兜底，用户点了它就要看到它打开）。
+/// 若目标窗口记忆的外框位置几乎完全落在所有显示器可视范围之外（如已拔掉的外接副屏旧坐标），
+/// 把它收回到主显示器工作区内，避免动画飞出后窗口停在屏幕外用户看不见。
+unsafe fn fx_clamp_landing_rect(r: RECT) -> RECT {
+    use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETWORKAREA};
+    use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HMONITOR};
+    unsafe extern "system" fn cb(hm: HMONITOR, _hdc: windows::Win32::Graphics::Gdi::HDC,
+        _rc: *mut RECT, lp: LPARAM) -> BOOL {
+        let v = &mut *(lp.0 as *mut Vec<RECT>);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(hm, &mut mi);
+        v.push(mi.rcMonitor);
+        BOOL(1)
+    }
+    let mut mons: Vec<RECT> = Vec::new();
+    let _ = EnumDisplayMonitors(None, None, Some(cb), LPARAM(&mut mons as *mut Vec<RECT> as isize));
+    let w = r.right - r.left;
+    let h = r.bottom - r.top;
+    for m in &mons {
+        let ow = (r.right.min(m.right) - r.left.max(m.left)).max(0);
+        let oh = (r.bottom.min(m.bottom) - r.top.max(m.top)).max(0);
+        if ow >= 200 && oh >= 150 {
+            return r;
+        }
+    }
+    let mut work = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+    let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut work as *mut RECT as *mut c_void), Default::default());
+    let nx = (work.left + 80).min((work.right - w - 20).max(work.left));
+    let ny = (work.top + 60).min((work.bottom - h - 20).max(work.top));
+    RECT { left: nx, top: ny, right: nx + w, bottom: ny + h }
+}
+
+unsafe fn fx_unpark_hwnd_safe(hwnd: HWND, win_rc: RECT) {
+    if hwnd.is_invalid() || !IsWindow(hwnd).as_bool() {
+        return;
+    }
+    let (hl, oa, ck) = fx_parked_cell().lock().ok()
+        .and_then(|list| list.iter().find(|e| e.hwnd == hwnd.0 as isize)
+            .map(|e| (e.had_layered, e.old_alpha, e.cloaked)))
+        .unwrap_or((false, 255, false));
+    // 先移回桌面目标位置（此时仍 alpha=0 隐形），再恢复不透明并显示
+    let _ = SetWindowPos(hwnd, HWND(ptr::null_mut()), win_rc.left, win_rc.top, 0, 0,
+        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    fx_uncloak_window(hwnd, hl, oa, ck);
+    let _ = SetWindowPos(hwnd, HWND(ptr::null_mut()), win_rc.left, win_rc.top, 0, 0,
+        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    if let Ok(mut list) = fx_parked_cell().lock() {
+        let key = hwnd.0 as isize;
+        list.retain(|e| e.hwnd != key);
+    }
+}
+
+unsafe fn fx_unpark_all() {
+    let drained: Vec<(isize, RECT, bool, bool, u8, bool)> = match fx_parked_cell().lock() {
+        Ok(mut list) => {
+            if list.is_empty() { return; }
+            list.drain(..).map(|e| (e.hwnd, e.win_rc, e.was_visible, e.had_layered, e.old_alpha, e.cloaked)).collect()
+        }
+        Err(_) => return,
+    };
+    for (hv, rc, was_vis, hl, oa, ck) in drained {
+        let hw = HWND(hv as *mut c_void);
+        if IsWindow(hw).as_bool() {
+            let _ = SetWindowPos(hw, HWND(ptr::null_mut()), rc.left, rc.top, 0, 0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            fx_uncloak_window(hw, hl, oa, ck);
+            if was_vis {
+                let _ = SetWindowPos(hw, HWND(ptr::null_mut()), rc.left, rc.top, 0, 0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            } else {
+                let _ = SetWindowPos(hw, HWND(ptr::null_mut()), rc.left, rc.top, 0, 0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                let _ = ShowWindow(hw, SW_HIDE);
+            }
+        }
+    }
+}
+
+unsafe fn fx_unpark_stale() {
+    let cutoff = now_s() - 5.0;
+    let stale: Vec<(isize, RECT)> = match fx_parked_cell().lock() {
+        Ok(mut list) => {
+            if list.iter().all(|e| e.at >= cutoff) { return; }
+            let mut out = Vec::new();
+            list.retain(|e| {
+                if e.at < cutoff {
+                    out.push((e.hwnd, e.win_rc));
+                    false
+                } else { true }
+            });
+            out
+        }
+        Err(_) => return,
+    };
+    for (hv, rc) in stale {
+        let hw = HWND(hv as *mut c_void);
+        if IsWindow(hw).as_bool() {
+            fx_log(&format!("watchdog: unpark stale hwnd={:#x}", hv));
+            // 已先从登记表移除，用当前可见性判断（若在屏幕外不可见则恢复隐藏）
+            fx_restore_parked(hw, rc, IsWindowVisible(hw).as_bool());
+        }
+    }
+}
+
+/// 抓到的图不能是纯色/全黑/全白空白（防止飞出一块白板）；采样网格统计量化颜色种类数。
+fn fx_img_has_content(px: &[u8]) -> bool {
+    if px.len() < 16 { return false; }
+    let n = px.len() / 4;
+    let mut bits = [0u64; 512]; // 32x32x32 = 32768 个 5bit RGB 桶（4KB 位图）
+    let mut distinct = 0usize;
+    let samples = 1024usize;
+    for k in 0..samples {
+        let idx = (k * n / samples) * 4;
+        if idx + 2 >= px.len() { break; }
+        let b = px[idx] as usize;
+        let g = px[idx + 1] as usize;
+        let r = px[idx + 2] as usize;
+        let bin = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+        let word = bin >> 6;
+        let bit = 1u64 << (bin & 63);
+        if bits[word] & bit == 0 {
+            bits[word] |= bit;
+            distinct += 1;
+            // >=2 种颜色即非纯黑/纯零未初始化帧：空白记事本/纯白页面窗口 1024 稀疏点常只有 2~4 个桶，不能误判空白。
+        if distinct >= 2 { return true; }
+        }
+    }
+    false
+}
+
+/// 抓窗口「视觉外框 rc_vis」对应的精确像素：PrintWindow 画的是整个 GetWindowRect 外框（含 ~7px 隐形边框），
+/// 直接按视觉宽高建 DIB 会把左侧 7px 边框算进去并裁掉右侧 7px 内容，导致末帧与真窗错位 7px。
+/// 这里先按外框大小抓，再按偏移裁剪出视觉矩形，保证末帧像素与恢复后的真窗逐像素对齐。
+unsafe fn fx_capture_vis(hwnd: HWND, rc_vis: &RECT, parked: bool) -> Option<(Vec<u8>, i32, i32)> {
+    use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+    let vw = rc_vis.right - rc_vis.left;
+    let vh = rc_vis.bottom - rc_vis.top;
+    if vw < 40 || vh < 40 || vw > 12000 || vh > 12000 {
+        return None;
+    }
+    let mut wr = RECT::default();
+    let has_wr = GetWindowRect(hwnd, &mut wr).is_ok();
+    let ww = if has_wr { (wr.right - wr.left).max(vw) } else { vw };
+    let wh = if has_wr { (wr.bottom - wr.top).max(vh) } else { vh };
+
+    for attempt in 0..2 {
+        let (bits, mdc, bmp) = make_dib(ww, wh);
+        if bits.is_null() || mdc.is_invalid() || bmp.is_invalid() {
+            if !mdc.is_invalid() { let _ = DeleteDC(mdc); }
+            if !bmp.is_invalid() { let _ = DeleteObject(HGDIOBJ(bmp.0)); }
+            return None;
+        }
+        let ok = PrintWindow(hwnd, mdc, PRINT_WINDOW_FLAGS(2)).as_bool();
+        let mut px = Vec::new();
+        if ok {
+            let ox = if has_wr { (rc_vis.left - wr.left).clamp(0, (ww - 1).max(0)) } else { 0 };
+            let oy = if has_wr { (rc_vis.top - wr.top).clamp(0, (wh - 1).max(0)) } else { 0 };
+            let cw = vw.min(ww - ox);
+            let ch = vh.min(wh - oy);
+            px = vec![0u8; (cw * ch * 4) as usize];
+            let raw = std::slice::from_raw_parts(bits, (ww * wh * 4) as usize);
+            for r in 0..ch as usize {
+                let s_off = ((oy as usize + r) * ww as usize + ox as usize) * 4;
+                let d_off = r * cw as usize * 4;
+                let n = cw as usize * 4;
+                if s_off + n <= raw.len() && d_off + n <= px.len() {
+                    px[d_off..d_off + n].copy_from_slice(&raw[s_off..s_off + n]);
+                }
+            }
+            for c in px.chunks_exact_mut(4) { c[3] = 255; }
+            if fx_img_has_content(&px) {
+                let _ = DeleteObject(HGDIOBJ(bmp.0));
+                let _ = DeleteDC(mdc);
+                fx_log(&format!("capture_vis {}x{} (win {}x{} crop {},{} ) parked={}", cw, ch, ww, wh, ox, oy, parked));
+                return Some((px, cw, ch));
+            }
+        }
+        let _ = DeleteObject(HGDIOBJ(bmp.0));
+        let _ = DeleteDC(mdc);
+        // 停靠在屏幕外的窗口不能走 BitBlt 兜底（屏幕外 BitBlt 只会抓到黑或别的像素）
+        if !parked && (!ok || attempt == 1) {
+            if let Some((bp, bw, bh)) = capture_window_img(hwnd, rc_vis) {
+                if fx_img_has_content(&bp) {
+                    return Some((bp, bw, bh));
+                }
+            }
+        }
+        if attempt == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+    }
+    None
+}
+
+// ── WinEvent 钩子：在新窗口首次 Show 的同一瞬间把它停靠到屏幕外，让用户根本看不到裸窗 ──
+static FX_HOOK_ARM: AtomicBool = AtomicBool::new(false);
+static FX_HOOK_READY: AtomicBool = AtomicBool::new(false);
+static FX_TARGET_PID: AtomicU32 = AtomicU32::new(0);
+
+/// 点击后新出现的目标 exe 进程集合（覆盖 notepad.exe 壳程序拉起的真实应用子进程，PID 与直接 spawn 不同）。
+fn fx_pid_set() -> &'static std::sync::Mutex<std::collections::HashSet<u32>> {
+    static S: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u32>>> = std::sync::OnceLock::new();
+    S.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn fx_is_target_pid(pid: u32) -> bool {
+    if pid == 0 { return false; }
+    fx_pid_set().lock().map(|s| s.contains(&pid)).unwrap_or(false)
+}
+
+/// 点击瞬间已存在的所有进程 PID 快照：快速停靠线程据此判定「新出现的进程」并立即移出屏幕。
+fn fx_before_pids() -> &'static std::sync::Mutex<std::collections::HashSet<u32>> {
+    static S: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u32>>> = std::sync::OnceLock::new();
+    S.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Toolhelp 快照收集所有进程 PID。
+fn fx_all_pids() -> std::collections::HashSet<u32> {
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32First, Process32Next, PROCESSENTRY32, TH32CS_SNAPPROCESS,
+    };
+    let mut out = std::collections::HashSet::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out; };
+        let mut pe = PROCESSENTRY32 {
+            dwSize: std::mem::size_of::<PROCESSENTRY32>() as u32,
+            ..Default::default()
+        };
+        if Process32First(snap, &mut pe).is_ok() {
+            loop {
+                out.insert(pe.th32ProcessID);
+                if Process32Next(snap, &mut pe).is_err() { break; }
+            }
+        }
+        let _ = windows::Win32::Foundation::CloseHandle(snap);
+    }
+    out
+}
+
+/// 排除「有属主的弹出窗 / WS_CHILD / 工具窗 / 编辑子窗口类」：如记事本的 NotepadTextBox、RichEditD2DPT
+/// 是主窗口定位驱动的附属窗口，绝不能当主窗口停到屏幕外再点亮或隐藏（会毁掉原程序控件状态）。
+unsafe fn fx_is_helper_top_window(hwnd: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindow, GW_OWNER, GWL_EXSTYLE, GWL_STYLE};
+    if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
+        if !owner.is_invalid() {
+            return true;
+        }
+    }
+    let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+    if (style & 0x40000000) != 0 {
+        return true;
+    }
+    let exstyle = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    if (exstyle & 0x80) != 0 {
+        return true;
+    }
+    let hc = window_class(hwnd);
+    matches!(hc.as_str(), "ComboLBox" | "ComboLBox32" | "tooltips_class32" | "SysShadow" | "IME"
+        | "MSCTFIME UI" | "RichEditD2DPT" | "NotepadTextBox")
+}
+
+/// 目标类型对应的「主窗口类」约束：explorer 开文件夹时会连带建一堆 WorkerW / DcppUserAdapter 等 136x39 隐藏消息窗，
+/// 不过滤掉会把 pending 与抓帧队列塞满导致真正的 CabinetWClass 超时；浏览器同理只认主窗口类。
+fn fx_class_ok_for_target(want_exe: Option<&str>, hc: &str) -> bool {
+    match want_exe.map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("explorer.exe") => matches!(hc, "CabinetWClass" | "ExplorerWClass"),
+        Some("msedge.exe") | Some("chrome.exe") | Some("brave.exe") | Some("vivaldi.exe") | Some("360chrome.exe") =>
+            hc == "Chrome_WidgetWin_1",
+        Some("firefox.exe") => hc == "MozillaWindowClass",
+        _ => true,
+    }
+}
+
+/// 当前正在监看的 want_exe（小写文件名，如 "notepad.exe"）：供快速预停识别「已存在旧 PID 复用建窗」。
+fn fx_want_exe_cell() -> &'static std::sync::Mutex<Option<String>> {
+    static CELL: std::sync::OnceLock<std::sync::Mutex<Option<String>>> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// 极简快速预停：新出现的无主顶层主窗口若属于目标 PID、新起进程或 want_exe（含单实例旧进程新建窗口），
+/// 立即 SetWindowPos 移到 -20000（微秒级样式过滤 + PID 级缓存 exe 匹配），随后通过 cands 交给 watch 精细验证。
+unsafe fn fx_fast_park_once(seen: &mut std::collections::HashSet<isize>, own_pid: u32, seed_only: bool) -> Vec<(isize, RECT)> {
+    struct Ctx<'a> {
+        seen: &'a mut std::collections::HashSet<isize>,
+        own_pid: u32,
+        out: Vec<(isize, RECT)>,
+        seed_only: bool,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let ctx = &mut *(lp.0 as *mut Ctx);
+        let key = hwnd.0 as isize;
+        // 注意：seen 只记录「已经接管停靠过的 HWND」，绝不能一冒头就塞进去——
+        // Chromium/Explorer 新窗口第一毫秒可能还没设好标题/样式/尺寸，一旦误标 seen 就永远不会再被预停。
+        if ctx.seen.contains(&key) {
+            return BOOL(1);
+        }
+        if ctx.seed_only {
+            ctx.seen.insert(key);
+            return BOOL(1);
+        }
+        if fx_is_ignored(hwnd) {
+            return BOOL(1);
+        }
+        if IsIconic(hwnd).as_bool() || fx_is_helper_top_window(hwnd) {
+            return BOOL(1);
+        }
+        {
+            let we0 = fx_want_exe_cell().lock().ok().and_then(|w| w.clone());
+            if !fx_class_ok_for_target(we0.as_deref(), &window_class(hwnd)) {
+                return BOOL(1);
+            }
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == ctx.own_pid {
+            return BOOL(1);
+        }
+        let tpid = FX_TARGET_PID.load(Ordering::Acquire);
+        let is_known_target = (tpid != 0 && pid == tpid) || fx_is_target_pid(pid);
+        let mut is_match = is_known_target;
+        if !is_match {
+            // 新出现的顶层窗口：新进程（点击后才诞生的 PID）或 exe 名匹配 want_exe（覆盖单实例旧 PID 复用 / explorer / 浏览器）。
+            // 上方已过滤 GW_OWNER / WS_CHILD / WS_EX_TOOLWINDOW / helper 类 / 目标主窗口类，无需再等标题或 caption 样式就绪。
+            let is_new_proc = fx_before_pids().lock().map(|s| !s.contains(&pid)).unwrap_or(false);
+            if is_new_proc {
+                is_match = true;
+            } else {
+                let want = fx_want_exe_cell().lock().ok().and_then(|w| w.clone());
+                if let Some(we) = want {
+                    is_match = fx_pid_exe_cached(pid, hwnd)
+                        .map(|p| p.rsplit(['\\', '/']).next().unwrap_or(&p).eq_ignore_ascii_case(&we))
+                        .unwrap_or(false);
+                }
+            }
+        }
+        if !is_match {
+            return BOOL(1);
+        }
+        let mut wr = RECT::default();
+        if GetWindowRect(hwnd, &mut wr).is_err() {
+            return BOOL(1);
+        }
+        if wr.left < -10000 || wr.left > 20000 || wr.right - wr.left < 40 || wr.bottom - wr.top < 40 {
+            return BOOL(1);
+        }
+        ctx.seen.insert(key);
+        // 先停到屏幕外，再入队（watch 验证非目标会按原可见性放回）
+        let vis_now = IsWindowVisible(hwnd).as_bool();
+        fx_park_window(hwnd, wr);
+        fx_log(&format!("fast-park hwnd={:#x} pid={} vis={} pos=({},{}) size={}x{}",
+            key, pid, vis_now as u8, wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top));
+        if wr.right - wr.left >= 200 && wr.bottom - wr.top >= 140 {
+            ctx.out.push((key, wr));
+        }
+        return BOOL(1);
+    }
+    let mut ctx = Ctx { seen, own_pid, out: Vec::new(), seed_only };
+    let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
+    ctx.out
+}
+/// Toolhelp 快照收集指定 exe 文件名的所有进程 PID（独立追踪线程用，绝不放在钩子或 watch 主循环里）。
+fn fx_pids_of_exe(exe_name: &str) -> Vec<u32> {
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32First, Process32Next, PROCESSENTRY32, TH32CS_SNAPPROCESS,
+    };
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out; };
+        let mut pe = PROCESSENTRY32 {
+            dwSize: std::mem::size_of::<PROCESSENTRY32>() as u32,
+            ..Default::default()
+        };
+        if Process32First(snap, &mut pe).is_ok() {
+            loop {
+                let raw: Vec<u8> = pe.szExeFile.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+                let name = String::from_utf8_lossy(&raw).to_string();
+                if name.eq_ignore_ascii_case(exe_name) {
+                    out.push(pe.th32ProcessID);
+                }
+                if Process32Next(snap, &mut pe).is_err() { break; }
+            }
+        }
+        let _ = windows::Win32::Foundation::CloseHandle(snap);
+    }
+    out
+}
+
+/// PID → exe 全路径缓存：钩子回调里绝不重复 OpenProcess（每次跨进程查询数毫秒，会导致窗口先在桌面露脸）。
+unsafe fn fx_pid_exe_cached(pid: u32, hwnd: HWND) -> Option<String> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u32, Option<String>>>> =
+        std::sync::OnceLock::new();
+    let cell = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(m) = cell.lock() {
+        if let Some(v) = m.get(&pid) {
+            return v.clone();
+        }
+    }
+    let r = window_exe(hwnd);
+    if let Ok(mut m) = cell.lock() {
+        if m.len() > 1024 { m.clear(); }
+        m.insert(pid, r.clone());
+    }
+    r
+}
+
+struct FxHookShared {
+    want_exe: Option<String>,
+    before: Vec<isize>,
+    all_before: std::collections::HashSet<isize>, // 点击前全部顶层 HWND（含隐藏窗口），杜绝碰旧隐藏辅助窗
+    cands: Vec<(isize, RECT, RECT)>, // (hwnd, 视觉 rc, 外框 win_rc)
+}
+
+fn fx_hook_cell() -> &'static std::sync::Mutex<FxHookShared> {
+    static CELL: std::sync::OnceLock<std::sync::Mutex<FxHookShared>> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| std::sync::Mutex::new(FxHookShared {
+        want_exe: None, before: Vec::new(), all_before: std::collections::HashSet::new(), cands: Vec::new(),
+    }))
+}
+
+/// 枚举当前所有顶层 HWND（含隐藏窗口）：点击瞬间拍一次快照成本 <1ms，供区分「全新 HWND」与「历史遗留隐藏窗口」。
+unsafe fn fx_all_top_hwnds_set() -> std::collections::HashSet<isize> {
+    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let s = &mut *(lp.0 as *mut std::collections::HashSet<isize>);
+        s.insert(hwnd.0 as isize);
+        BOOL(1)
+    }
+    let mut s = std::collections::HashSet::new();
+    let _ = EnumWindows(Some(cb), LPARAM(&mut s as *mut std::collections::HashSet<isize> as isize));
+    s
+}
+
+unsafe extern "system" fn fx_win_ev_proc(_h: windows::Win32::UI::Accessibility::HWINEVENTHOOK,
+                                          event: u32, hwnd: HWND, id_obj: i32, id_child: i32,
+                                          _thread: u32, _ms: u32) {
+    // EVENT_OBJECT_CREATE = 0x8000，EVENT_OBJECT_SHOW = 0x8002，EVENT_OBJECT_LOCATIONCHANGE = 0x800B（防窗口自移回桌面）
+    if !FX_HOOK_ARM.load(Ordering::Acquire)
+        || (event != 0x8002 && event != 0x8000 && event != 0x800B)
+        || id_obj != 0 || id_child != 0 {
+        return;
+    }
+    if hwnd.0.is_null() || !IsWindow(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        return;
+    }
+    if fx_is_helper_top_window(hwnd) {
+        return;
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if fx_is_ignored(hwnd) {
+        return;
+    }
+    let tpid = FX_TARGET_PID.load(Ordering::Acquire);
+    let is_target_pid = (tpid != 0 && pid == tpid) || fx_is_target_pid(pid);
+    let (want_exe, in_before) = match fx_hook_cell().lock() {
+        Ok(cfg) => (cfg.want_exe.clone(), cfg.all_before.contains(&(hwnd.0 as isize))),
+        Err(_) => return,
+    };
+    if in_before {
+        return;
+    }
+    let mut wr = RECT::default();
+    if GetWindowRect(hwnd, &mut wr).is_err() {
+        return;
+    }
+    // 已在停靠中的窗口（坐标在 -20000）不重复处理
+    if wr.left < -10000 {
+        return;
+    }
+    if !fx_class_ok_for_target(want_exe.as_deref(), &window_class(hwnd)) {
+        return;
+    }
+    let w_sz = wr.right - wr.left;
+    let h_sz = wr.bottom - wr.top;
+    let full_sz = w_sz >= 200 && h_sz >= 140;
+    if w_sz < 40 || h_sz < 40 {
+        return;
+    }
+    let title_len = GetWindowTextLengthW(hwnd);
+    if !is_target_pid {
+        // 非直接子进程（explorer 文件夹、已有/新浏览器主进程、单实例旧 PID 新窗口）：
+        // 按精确 want_exe 匹配进程映像；已通过主窗口类白名单（Chrome_WidgetWin_1/CabinetWClass 等）的窗口
+        // 不要求标题或 caption 样式先就绪——在 CREATE 第一时间停到 -20000 + alpha=0，绝不等到 SHOW。
+        let matches_want = want_exe.as_deref().map(|we| {
+            fx_pid_exe_cached(pid, hwnd)
+                .map(|p| p.rsplit(['\\', '/']).next().unwrap_or(&p).eq_ignore_ascii_case(we))
+                .unwrap_or(false)
+        }).unwrap_or(false);
+        if !matches_want {
+            return;
+        }
+        if title_len == 0 && !full_sz {
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            if (style & 0x00C40000) == 0 && w_sz < 200 {
+                return; // 无标题、无窗口框且尺寸很小的辅助窗不接管
+            }
+        }
+    }
+    if event == 0x800B {
+        fx_park_window(hwnd, wr);
+        if full_sz {
+            if let Ok(mut cfg) = fx_hook_cell().lock() {
+                if !cfg.cands.iter().any(|(h, _, _)| *h == hwnd.0 as isize) {
+                    let rc_vis = fx_frame_rect(hwnd).unwrap_or(wr);
+                    cfg.cands.push((hwnd.0 as isize, rc_vis, wr));
+                }
+            }
+        }
+        return;
+    }
+    // ⚠️ 第一件事就是把窗口移到屏幕外（SetWindowPos 在 fx_park_window 第一行，锁和 DWM 查询都在之后）：
+    // 隐藏启动的窗口移动时用户完全无感；无视 SW_HIDE 自显的窗口也在回调第一刻被移走。
+    fx_park_window(hwnd, wr);
+    fx_log(&format!("hook park({}) hwnd={:#x} pid={} pos=({},{}) size={}x{} full={}",
+        if event == 0x8000 { "create" } else { "show" }, hwnd.0 as isize, pid, wr.left, wr.top,
+        w_sz, h_sz, full_sz as u8));
+    if full_sz {
+        let rc_vis = fx_frame_rect(hwnd).unwrap_or(wr);
+        if let Ok(mut cfg) = fx_hook_cell().lock() {
+            if !cfg.cands.iter().any(|(h, _, _)| *h == hwnd.0 as isize) {
+                cfg.cands.push((hwnd.0 as isize, rc_vis, wr));
+            }
+        }
+    }
+}
+
+/// 把 struct 包一层以便跨线程 move（内部 HDC/HBITMAP/HWND/*mut u8 句柄在同进程内可跨线程持有，且生命周期独占）。
+struct FxSendRun(FxRun);
+unsafe impl Send for FxSendRun {}
+
+/// 独立渲染线程主循环：
+/// - ULW 窗口在本线程创建、更新、销毁（满足 UpdateLayeredWindow 同线程所有权，不被 UI 线程抢）；
+/// - `timeBeginPeriod(1)` 把系统计时精度提到 1ms，8ms（~120Hz）精确节拍，不再吃 WM_TIMER 15.6ms/合并抖动；
+/// - 窗口恢复与置前放在本线程末帧：先把真窗口移回 `run.rc`（位于置顶 ULW 下方，用户看不见），
+///   自然播完时再调 `focus_window` 提到最前，最后隐藏 ULW —— 交接瞬间真窗已在原处最上层。
+struct FxThreadGuard {
+    hwnd: HWND,
+    win_rc: RECT,
+    ulw: HWND,
+    preview: bool,
+}
+impl Drop for FxThreadGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if self.preview {
+                if !self.ulw.is_invalid() {
+                    let _ = ShowWindow(self.ulw, SW_HIDE);
+                    if IsWindow(self.ulw).as_bool() { let _ = DestroyWindow(self.ulw); }
+                }
+                timeEndPeriod(1);
+                return;
+            }
+            let hwnd_ok = !self.hwnd.is_invalid() && IsWindow(self.hwnd).as_bool();
+            let need_park_restore = hwnd_ok && {
+                let mut r = RECT::default();
+                GetWindowRect(self.hwnd, &mut r).map(|_| r.left < -15000).unwrap_or(false)
+            };
+            if hwnd_ok && need_park_restore {
+                if std::thread::panicking() {
+                    fx_log("PANIC detected in fx render thread; restoring parked window via guard");
+                }
+                fx_unpark_hwnd_safe(self.hwnd, self.win_rc);
+            } else if hwnd_ok {
+                // 已在屏幕上也确保从登记表移除，防看门狗二次误拉
+                if let Ok(mut list) = fx_parked_cell().lock() {
+                    list.retain(|e| e.hwnd != self.hwnd.0 as isize);
+                }
+            }
+            if !self.ulw.is_invalid() {
+                let _ = ShowWindow(self.ulw, SW_HIDE);
+                if IsWindow(self.ulw).as_bool() { let _ = DestroyWindow(self.ulw); }
+            }
+            if OPENFX_ULW.load(Ordering::SeqCst) == self.ulw.0 as isize {
+                OPENFX_ULW.store(0, Ordering::SeqCst);
+            }
+            timeEndPeriod(1);
+        }
+    }
+}
+
+unsafe fn fx_thread_main(mut run: FxRun, my_gen: u64) {
+    timeBeginPeriod(1);
+    let ulw = fx_create_ulw_window();
+    if ulw.is_invalid() || run.dib_bits.is_null() {
+        if !ulw.is_invalid() { let _ = DestroyWindow(ulw); }
+        fx_unpark_hwnd_safe(run.hwnd, run.win_rc);
+        timeEndPeriod(1);
+        return;
+    }
+    let mut guard = FxThreadGuard { hwnd: run.hwnd, win_rc: run.win_rc, ulw, preview: run.preview };
+    // 先在图标附近摆一个 64x64 的小窗显示出来（具体尺寸每帧由 UpdateLayeredWindow 的 dirty 决定）
+    let init_x = (run.src_x - 32.0) as i32;
+    let init_y = (run.src_y - 32.0) as i32;
+    let _ = SetWindowPos(ulw, HWND_TOPMOST, init_x, init_y, 64, 64, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    if FX_GEN.load(Ordering::SeqCst) == my_gen {
+        OPENFX_ULW.store(ulw.0 as isize, Ordering::SeqCst);
+    }
+    run.t0 = now_s();
+    let _ = fx_render_into(&mut run, ulw, true);
+
+    let mut next_t = now_s() + 0.008;
+    let mut last_park_check = now_s();
+    let mut natural_done = false;
+    let mut perf_frames = 0u32;
+    let perf_t0 = std::time::Instant::now();
+    let mut perf_wall_sum = 0.0f64;
+    let mut perf_max = 0.0f64;
+    loop {
+        if FX_GEN.load(Ordering::SeqCst) != my_gen {
+            break;
+        }
+        // 非阻塞泵消息，保证本线程的 ULW 及时响应系统消息
+        let mut msg = MSG::default();
+        while windows::Win32::UI::WindowsAndMessaging::PeekMessageW(
+            &mut msg, HWND(ptr::null_mut()), 0, 0,
+            windows::Win32::UI::WindowsAndMessaging::PM_REMOVE).as_bool()
+        {
+            let _ = DispatchMessageW(&msg);
+        }
+        if !run.preview {
+            // alpha=0 透明停靠下真窗即使短暂自己挪回桌面坐标也保持 DWM 全透明，不中止飞出；末帧统一精确归位。
+            if now_s() - last_park_check > 0.06 {
+                last_park_check = now_s();
+                fx_unpark_stale();
+            }
+        }
+        let f_ts = std::time::Instant::now();
+        let done = fx_render_into(&mut run, ulw, true);
+        let f_ms = f_ts.elapsed().as_secs_f64() * 1000.0;
+        perf_frames += 1;
+        perf_wall_sum += f_ms;
+        if f_ms > perf_max { perf_max = f_ms; }
+        if done {
+            let t = (now_s() - run.t0) * 1000.0;
+            let fly_dur = if run.mode == 3 { FX_ORIGAMI_DUR } else { 560.0f32 };
+            natural_done = !run.preview && t >= fly_dur as f64;
+            if natural_done {
+                // 交接前画一帧精确终点（t=fly_dur, alpha=1, 全画布干净），保证 UL 最后一帧与真窗像素对齐零跳变
+                fx_compose_frame(&mut run, fly_dur, 1.0, false, None);
+                let dst = POINT { x: run.bbox.left, y: run.bbox.top };
+                let sp = POINT::default();
+                let sz = SIZE { cx: run.w, cy: run.h };
+                let bf = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: 1 };
+                let _ = UpdateLayeredWindow(ulw, HDC(ptr::null_mut()), Some(&dst), Some(&sz),
+                    run.dib_dc, Some(&sp), COLORREF(0), Some(&bf), ULW_ALPHA);
+            }
+            break;
+        }
+        // 精确节拍：距目标时刻 >2ms 时睡 1ms（timeBeginPeriod(1) 保证精度），尾段自旋消除睡眠舍入误差
+        while now_s() < next_t {
+            let rem_ms = (next_t - now_s()) * 1000.0;
+            if rem_ms > 2.0 {
+                windows::Win32::System::Threading::Sleep(1);
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+        let now = now_s();
+        next_t = if now - next_t > 0.020 { now + 0.008 } else { next_t + 0.008 };
+    }
+
+    let elapsed_ms = perf_t0.elapsed().as_secs_f64() * 1000.0;
+    fx_log(&format!("[fx-perf] mode={} frames={} wall_ms={:.0} fps={:.1} avg_render={:.2}ms max_frame={:.2}ms",
+        run.mode, perf_frames, elapsed_ms,
+        if elapsed_ms > 1.0 { perf_frames as f64 * 1000.0 / elapsed_ms } else { 0.0 },
+        if perf_frames > 0 { perf_wall_sum / perf_frames as f64 } else { 0.0 }, perf_max));
+    // 先恢复真窗并（自然播完时）置前，此时 ULW 仍盖在上面显示精确末帧；最后 guard drop 撤掉 ULW
+    if !run.preview && !run.hwnd.is_invalid() && IsWindow(run.hwnd).as_bool() {
+        fx_unpark_hwnd_safe(run.hwnd, run.win_rc);
+        post(WM_APP_CARD_FX_LAND, run.hwnd.0 as usize, 0);
+        if natural_done && FX_GEN.load(Ordering::SeqCst) == my_gen {
+            focus_window(run.hwnd);
+        }
+    }
+    guard.win_rc = run.win_rc; // 若上面已恢复，guard 内会检测 left >= -15000 不再重复移动
+    drop(guard);
+}
+
+unsafe fn open_fx_start_run(st: &mut State, run: FxRun) {
+    // 只作废旧渲染线程、不 unpark 当前刚停靠的 run.hwnd（旧 worker 退出时会自己恢复旧窗口）
+    FX_GEN.fetch_add(1, Ordering::SeqCst);
+    let mh = MAIN_HWND.load(Ordering::Relaxed);
+    if mh != 0 {
+        let _ = KillTimer(HWND(mh as *mut c_void), TIMER_OPENFX);
+    }
+    let uh = OPENFX_ULW.swap(0, Ordering::SeqCst);
+    if uh != 0 {
+        let _ = ShowWindow(HWND(uh as *mut c_void), SW_HIDE);
+    }
+    if run.dib_bits.is_null() {
+        fx_unpark_hwnd_safe(run.hwnd, run.win_rc);
+        post(WM_APP_CARD_FX_LAND, run.hwnd.0 as usize, 0);
+        return;
+    }
+    let my_gen = FX_GEN.load(Ordering::SeqCst);
+    let boxed = Box::new(FxSendRun(run));
+    // 将所有权通过 move 交给渲染线程；Box<FxSendRun> 为 Send，进入线程闭包后先取出内部 FxRun
+    std::thread::spawn(move || {
+        let run = boxed.0;
+        unsafe { fx_thread_main(run, my_gen) };
+        // run 在 fx_thread_main 内或此处 drop（释放 DIB/DC）
+    });
+}
+
+unsafe fn open_fx_stop(st: &mut State) {
+    FX_GEN.fetch_add(1, Ordering::SeqCst);
+    let mh = MAIN_HWND.load(Ordering::Relaxed);
+    if mh != 0 {
+        let _ = KillTimer(HWND(mh as *mut c_void), TIMER_OPENFX);
+    }
+    let uh = OPENFX_ULW.swap(0, Ordering::SeqCst);
+    if uh != 0 {
+        let _ = ShowWindow(HWND(uh as *mut c_void), SW_HIDE);
+    }
+    // 取消/新启动时立即把所有停靠在屏幕外的窗口恢复原位（幂等，恢复同一目标矩形无副作用）
+    fx_unpark_all();
+}
+
+/// 计算覆盖窗口矩形 + 起点周围的 ULW 包围盒（钳在虚拟屏内）。
+unsafe fn fx_overlay_bbox(rc: &RECT, src_x: f32, src_y: f32, pad: f32) -> RECT {
+    let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    let l = (rc.left as f32 - 90.0).min(src_x - pad).floor().max(vx as f32) as i32;
+    let t = (rc.top as f32 - 90.0).min(src_y - pad).floor().max(vy as f32) as i32;
+    let r = ((rc.right as f32 + 90.0).max(src_x + pad).ceil()).min((vx + vw) as f32) as i32;
+    let b = ((rc.bottom as f32 + 90.0).max(src_y + pad).ceil()).min((vy + vh) as f32) as i32;
+    RECT { left: l, top: t, right: r.max(l + 64), bottom: b.max(t + 64) }
+}
+
+/// 后台窗口已停放到屏幕外并完成抓帧 → UI 线程直接启动飞出（不再抓桌面快照、不再做 UI 线程上的 PrintWindow）。
+unsafe fn open_fx_begin(st: &mut State, hwnd: HWND) -> bool {
+    let tb = now_s();
+    if st.loading.is_none() || st.hiding || st.open_fx == 0 {
+        fx_log(&format!("skip: loading={} hiding={} mode={}", st.loading.is_some(), st.hiding, st.open_fx));
+        return false;
+    }
+    if hwnd.is_invalid() || !IsWindow(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        fx_log("skip: hwnd invalid/iconic");
+        return false;
+    }
+    let prepared = {
+        let mut slot = fx_prepared_cell().lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().map(|p| p.hwnd == hwnd.0 as isize).unwrap_or(false) {
+            slot.take()
+        } else { None }
+    };
+    let Some(prep) = prepared else {
+        fx_log("skip: no prepared capture");
+        return false;
+    };
+    let rc = prep.rc;
+    if rc.right - rc.left < 80 || rc.bottom - rc.top < 60 {
+        fx_log(&format!("skip: rect too small {}x{}", rc.right - rc.left, rc.bottom - rc.top));
+        return false;
+    }
+    let src_x = st.open_fx_src.0;
+    let src_y = st.open_fx_src.1;
+    let pad = 280.0;
+    let bbox = fx_overlay_bbox(&rc, src_x, src_y, pad);
+    let w = bbox.right - bbox.left;
+    let h = bbox.bottom - bbox.top;
+    let (bits, mdc, bmp) = make_dib(w, h);
+    if bits.is_null() || mdc.is_invalid() || bmp.is_invalid() {
+        fx_log("skip: make_dib failed");
+        return false;
+    }
+    fx_log(&format!("begin mode={} rc=({},{})-({},{}) src=({:.0},{:.0}) canvas={}x{} begin_cost={:.2}ms",
+        st.open_fx, rc.left, rc.top, rc.right, rc.bottom, src_x, src_y, w, h, (now_s() - tb) * 1000.0));
+    let run = FxRun {
+        mode: st.open_fx.clamp(1, 4),
+        hwnd,
+        preview: false,
+        src_x, src_y,
+        rc, win_rc: prep.win_rc, bbox, w, h,
+        dib_dc: mdc, dib_bmp: bmp, dib_bits: bits,
+        src_img: prep.src_img, sw: prep.sw, sh: prep.sh,
+        clean: None, // 真窗口已停靠在屏幕外 → 底下就是实时桌面，绝不铺旧快照
+            prev_dirty: None, dump_next: 0,
+        t0: now_s(),
+    };
+    // 轮盘立即收掉（不做 160ms 玻璃模糊淡出）：避免淡出抓屏与飞出动效抢 CPU/DWM，画面也只有一层飞行窗口
+    st.loading = None;
+    st.open_fx_clean = None;
+    set_mood(st, 0);
+    thumb_hide();
+    close_menu_now(st);
+    open_fx_start_run(st, run);
+    true
+}
+
+/// 内置卡片（便签 / 检索 / 剪贴板）从轮盘点开：open_fx>0 时先在屏幕外建卡渲染首帧，再从图标位置飞出落回原位。
+/// which: 0=便签，1=检索，2=剪贴板。
+unsafe fn open_card_action(st: &mut State, which: u8) {
+    let will_fx = st.open_fx > 0 && match which {
+        0 => !st.nt_shown,
+        1 => !st.sr_shown && st.sr_on,
+        _ => !st.cl_shown,
+    };
+    if !will_fx {
+        // toggle 收起、功能未开启等仍走原有同步路径
+        close_menu_now(st);
+        match which {
+            0 => open_note(st),
+            1 => open_search(st),
+            _ => open_clip(st),
+        }
+        return;
+    }
+    open_fx_stop(st);
+    let ai = st.active_app.unwrap_or(0);
+    let ci = st.hover_chip.unwrap_or(LOADING_HUB);
+    // 先立刻收起轮盘再抓毛玻璃底：轮盘若还在屏幕上会被卡片底图拍进去
+    close_menu_now(st);
+    st.open_fx_src = open_fx_src_pos(st, ai, ci);
+    st.open_fx_clean = None;
+    st.loading = None;
+    CARD_FX_OFFSCREEN.store(true, Ordering::SeqCst);
+    match which {
+        0 => open_note(st),
+        1 => open_search(st),
+        _ => open_clip(st),
+    }
+    CARD_FX_OFFSCREEN.store(false, Ordering::SeqCst);
+    start_card_fx_from_open(st, which);
+}
+
+/// 卡片已在 -20000 处点亮并 `*_present` 渲染完毕：直接从 ULW 画布 `c_lo_bits` 裁出卡片主体矩形，
+/// 预乘像素 source-over 到纸色（圆角抗锯齿边缘干净、无黑角），启动飞出动画；末帧由渲染线程归位并抢回焦点。
+unsafe fn start_card_fx_from_open(st: &mut State, which: u8) {
+    let (hv, shown, x0, y0) = match which {
+        0 => (NOTE_HWND.load(Ordering::SeqCst), st.nt_shown, st.nt_x, st.nt_y),
+        1 => (SEARCH_HWND.load(Ordering::SeqCst), st.sr_shown, st.sr_x, st.sr_y),
+        _ => (CLIP_HWND.load(Ordering::SeqCst), st.cl_shown, st.cl_x, st.cl_y),
+    };
+    let hwnd = HWND(hv as *mut c_void);
+    if !shown || hv == 0 || !IsWindow(hwnd).as_bool() {
+        fx_log(&format!("card fx: card not shown after open which={} shown={}", which, shown as u8));
+        return;
+    }
+    let ww = st.c_lo_w;
+    let wh = st.c_lo_h;
+    let m = card_px(S_M);
+    let win_rc = RECT { left: x0, top: y0, right: x0 + card_win_w(), bottom: y0 + card_win_h() };
+    if st.c_lo_bits.is_null() || ww < 2 * m + 80 || wh < 2 * m + 60 {
+        fx_unpark_hwnd_safe(hwnd, win_rc);
+        post(WM_APP_CARD_FX_LAND, hv as usize, 0);
+        return;
+    }
+    let bw = ww - 2 * m;
+    let bh = wh - 2 * m;
+    let (pr, pg, pb) = pal_of(st.glass_liquid).paper;
+    let mut src_img = vec![0u8; (bw * bh * 4) as usize];
+    let src_slice = std::slice::from_raw_parts(st.c_lo_bits, (ww * wh * 4) as usize);
+    for ry in 0..bh {
+        let so = ((ry + m) as usize * ww as usize + m as usize) * 4;
+        let doff = (ry as usize * bw as usize) * 4;
+        for x in 0..bw as usize {
+            let s = so + x * 4;
+            let d = doff + x * 4;
+            let a = src_slice[s + 3] as u32;
+            let inv = 255 - a;
+            src_img[d] = (src_slice[s] as u32 + pb as u32 * inv / 255).min(255) as u8;
+            src_img[d + 1] = (src_slice[s + 1] as u32 + pg as u32 * inv / 255).min(255) as u8;
+            src_img[d + 2] = (src_slice[s + 2] as u32 + pr as u32 * inv / 255).min(255) as u8;
+            src_img[d + 3] = 255;
+        }
+    }
+    // rc 用卡片主体矩形（内缩阴影留白 m），win_rc 用整窗矩形用于恢复 SetWindowPos
+    let rc = RECT { left: x0 + m, top: y0 + m, right: x0 + m + bw, bottom: y0 + m + bh };
+    let mut cur_wr = RECT::default();
+    let _ = GetWindowRect(hwnd, &mut cur_wr);
+    if cur_wr.left > -15000 {
+        let _ = SetWindowPos(hwnd, None, -20000, -20000, 0, 0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if let Ok(mut list) = fx_parked_cell().lock() {
+        list.retain(|e| e.hwnd != hv);
+        list.push(FxParkedEntry { hwnd: hv, win_rc, at: now_s(), was_visible: true, had_layered: false, old_alpha: 255, cloaked: false });
+    }
+    let src_x = st.open_fx_src.0;
+    let src_y = st.open_fx_src.1;
+    let pad = 280.0;
+    let bbox = fx_overlay_bbox(&rc, src_x, src_y, pad);
+    let w = bbox.right - bbox.left;
+    let h = bbox.bottom - bbox.top;
+    let (bits, mdc, bmp) = make_dib(w, h);
+    if bits.is_null() || mdc.is_invalid() || bmp.is_invalid() {
+        fx_log("card fx skip: make_dib failed");
+        if !mdc.is_invalid() { let _ = DeleteDC(mdc); }
+        if !bmp.is_invalid() { let _ = DeleteObject(HGDIOBJ(bmp.0)); }
+        fx_restore_parked(hwnd, win_rc, true);
+        post(WM_APP_CARD_FX_LAND, hv as usize, 0);
+        return;
+    }
+    fx_log(&format!("card fx begin which={} mode={} win_rc=({},{})-({},{}) body={}x{} src=({:.0},{:.0})",
+        which, st.open_fx, win_rc.left, win_rc.top, win_rc.right, win_rc.bottom, bw, bh, src_x, src_y));
+    let run = FxRun {
+        mode: st.open_fx.clamp(1, 4),
+        hwnd,
+        preview: false,
+        src_x, src_y,
+        rc, win_rc, bbox, w, h,
+        dib_dc: mdc, dib_bmp: bmp, dib_bits: bits,
+        src_img, sw: bw, sh: bh,
+        clean: None,
+            prev_dirty: None, dump_next: 0,
+        t0: now_s(),
+    };
+    st.loading = None;
+    st.open_fx_clean = None;
+    set_mood(st, 0);
+    open_fx_start_run(st, run);
+}
+
+/// 外观页「预览效果」：不启动也不隐藏任何真窗口，用合成窗口位图在设置窗旁边的空桌面飞出后消散。
+unsafe fn open_fx_preview(st: &mut State, hwnd_settings: HWND) {
+    open_fx_stop(st);
+    let mode = if st.open_fx == 0 { 1 } else { st.open_fx.min(4) };
+    let mon = windows::Win32::Graphics::Gdi::MonitorFromWindow(
+        hwnd_settings, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO::default();
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    if !windows::Win32::Graphics::Gdi::GetMonitorInfoW(mon, &mut mi).as_bool() {
+        return;
+    }
+    let mr = mi.rcMonitor;
+    let mw = mr.right - mr.left;
+    let mh = mr.bottom - mr.top;
+    let tw = ((mw as f32) * 0.50).clamp(360.0, 980.0) as i32;
+    let th = ((mh as f32) * 0.50).clamp(260.0, 640.0) as i32;
+    let mut sr = RECT::default();
+    let _ = GetWindowRect(hwnd_settings, &mut sr);
+    let mut left = mr.left + (mw - tw) / 2;
+    if sr.right + 28 + tw <= mr.right - 16 {
+        left = sr.right + 28;
+    } else if sr.left - 28 - tw >= mr.left + 16 {
+        left = sr.left - 28 - tw;
+    }
+    let top = (mr.top + (mh - th) / 2).max(mr.top + 16);
+    let rc = RECT { left, top, right: left + tw, bottom: top + th.min(mr.bottom - top - 16) };
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let (sx, sy) = if pt.x >= mr.left && pt.x <= mr.right && pt.y >= mr.top && pt.y <= mr.bottom {
+        (pt.x as f32, pt.y as f32)
+    } else {
+        ((mr.left + 90) as f32, (mr.top + mh / 2) as f32)
+    };
+    let bbox = fx_overlay_bbox(&rc, sx, sy, 470.0);
+    let w = bbox.right - bbox.left;
+    let h = bbox.bottom - bbox.top;
+    let (bits, mdc, bmp) = make_dib(w, h);
+    if bits.is_null() || mdc.is_invalid() || bmp.is_invalid() {
+        return;
+    }
+    let (src_img, sw, sh) = fx_mock_image();
+    let run = FxRun {
+        mode,
+        hwnd: HWND(ptr::null_mut()),
+        preview: true,
+        src_x: sx, src_y: sy,
+        rc, win_rc: rc, bbox, w, h,
+        dib_dc: mdc, dib_bmp: bmp, dib_bits: bits,
+        src_img, sw, sh,
+        clean: None,
+            prev_dirty: None, dump_next: 0,
+        t0: now_s(),
+    };
+    open_fx_start_run(st, run);
+}
+
+/// 合成一张像模像样的窗口预览图（纯软件画，不走会按 UI 缩放 `sxv` 的 GDI 文本函数）。
+fn fx_mock_image() -> (Vec<u8>, i32, i32) {
+    let w = 880i32;
+    let h = 540i32;
+    let mut px = vec![255u8; (w * h * 4) as usize];
+    for p in px.chunks_exact_mut(4) {
+        p[0] = 255; p[1] = 255; p[2] = 255; p[3] = 255;
+    }
+    unsafe {
+        fx_rr_solid(&mut px, w, h, 0.0, 0.0, w as f32, 34.0, 0.0, (244, 244, 246), 1.0);
+        fx_rr_solid(&mut px, w, h, 0.0, 34.0, w as f32, 1.0, 0.0, (226, 226, 231), 1.0);
+        fx_rr_solid(&mut px, w, h, 14.0, 8.0, 18.0, 18.0, 5.0, (52, 52, 60), 1.0);
+        fx_rr_solid(&mut px, w, h, 42.0, 13.0, 138.0, 8.0, 4.0, (84, 84, 92), 1.0);
+        fx_rr_solid(&mut px, w, h, 192.0, 13.0, 52.0, 8.0, 4.0, (168, 168, 176), 1.0);
+        // 右上最小化/最大化/关闭
+        fx_rr_solid(&mut px, w, h, (w - 126) as f32, 16.0, 12.0, 1.5, 0.0, (90, 90, 98), 1.0);
+        fx_stroke_rr(&mut px, w, h, (w - 94) as f32, 12.0, 10.0, 10.0, 1.0, 1.4, (90, 90, 98), 1.0);
+        fx_stroke_rr(&mut px, w, h, (w - 62) as f32, 12.0, 10.0, 10.0, 1.0, 1.4, (90, 90, 98), 1.0);
+        // 侧栏
+        fx_rr_solid(&mut px, w, h, 0.0, 35.0, 108.0, (h - 35) as f32, 0.0, (250, 250, 251), 1.0);
+        fx_rr_solid(&mut px, w, h, 108.0, 35.0, 1.0, (h - 35) as f32, 0.0, (226, 226, 231), 1.0);
+        for i in 0..6usize {
+            let sw2 = if i == 0 { 76.0 } else { 58.0 };
+            fx_rr_solid(&mut px, w, h, 16.0, 54.0 + i as f32 * 26.0, sw2, 7.0, 3.5, (214, 214, 220), 1.0);
+        }
+        // 正文行 + 两块内容卡片，斜向液颈拉伸时线条连续弯曲一眼可见
+        let ratios = [0.62, 0.86, 0.78, 0.91, 0.48];
+        for (i, r) in ratios.iter().enumerate() {
+            fx_rr_solid(&mut px, w, h, 130.0, 54.0 + i as f32 * 22.0, (w as f32 - 180.0) * r, 7.0, 3.5, (206, 206, 214), 1.0);
+        }
+        for c in 0..2usize {
+            let bx = 130.0 + c as f32 * ((w as f32 - 180.0) * 0.5 + 10.0);
+            let bw = (w as f32 - 190.0) * 0.5 - 8.0;
+            fx_rr_solid(&mut px, w, h, bx, 186.0, bw, 128.0, 10.0, (247, 247, 250), 1.0);
+            fx_stroke_rr(&mut px, w, h, bx, 186.0, bw, 128.0, 10.0, 1.2, (226, 226, 232), 1.0);
+            fx_rr_solid(&mut px, w, h, bx + 16.0, 204.0, bw * 0.45, 8.0, 4.0, (120, 120, 130), 1.0);
+            for k2 in 0..3usize {
+                fx_rr_solid(&mut px, w, h, bx + 16.0, 230.0 + k2 as f32 * 20.0, bw * (0.8 - k2 as f32 * 0.15), 6.0, 3.0, (212, 212, 220), 1.0);
+            }
+        }
+        for i in 0..4usize {
+            fx_rr_solid(&mut px, w, h, 130.0, 336.0 + i as f32 * 24.0, (w as f32 - 180.0) * (0.9 - i as f32 * 0.12), 7.0, 3.5, (214, 214, 220), 1.0);
+        }
+    }
+    (px, w, h)
+}
+
+/// 离屏验证：把四套动效关键帧叠加到「已弹出真窗口」的合成桌面上导出 BMP，
+/// 同时验证干净底图确实遮住底层真窗口，并统计软件绘制单帧耗时。
+unsafe fn fx_bench_offscreen() {
+    let rc = RECT { left: 120, top: 60, right: 120 + 1638, bottom: 60 + 934 };
+    let src_x = 1660.0f32;
+    let src_y = 950.0f32;
+    let bbox = fx_overlay_bbox(&rc, src_x, src_y, 470.0);
+    let w = bbox.right - bbox.left;
+    let h = bbox.bottom - bbox.top;
+    let sw = rc.right - rc.left;
+    let sh = rc.bottom - rc.top;
+    let mut src_img = vec![255u8; (sw * sh * 4) as usize];
+    for y in 0..sh as usize {
+        for x in 0..sw as usize {
+            let o = (y * sw as usize + x) * 4;
+            src_img[o] = ((x / 7 + y / 11) % 255) as u8;
+            src_img[o + 1] = ((x / 13) % 255) as u8;
+            src_img[o + 2] = ((y / 5) % 255) as u8;
+            src_img[o + 3] = 255;
+        }
+    }
+    let ulw = openfx_ulw_ensure();
+    let _ = SetWindowPos(ulw, HWND_TOPMOST, -30000, -30000, w, h, SWP_NOACTIVATE);
+    let _ = ShowWindow(ulw, SW_HIDE);
+    println!("[bench] production path (premul direct, dirty clear, no clean bg) bbox = {}x{}", w, h);
+    for mode in [1u8, 2, 3, 4] {
+        let (bits, _mdc, bmp) = make_dib(w, h);
+        let mut run = FxRun {
+            mode,
+            hwnd: HWND(ptr::null_mut()),
+            preview: false,
+            src_x, src_y,
+            rc, win_rc: rc, bbox, w, h,
+            dib_dc: _mdc, dib_bmp: bmp, dib_bits: bits,
+            src_img: src_img.clone(), sw, sh,
+            clean: None,
+            prev_dirty: None, dump_next: 0,
+            t0: now_s(),
+        };
+        for &t in &[60.0f32, 180.0, 320.0, 480.0] {
+            let dirty = fx_dirty_rect(&run, t);
+            let (dx0, dy0, dx1, dy1) = dirty;
+            // 预热
+            fx_compose_frame(&mut run, t, 1.0, false, Some(dirty));
+            let mut times = Vec::new();
+            let mut c_times = Vec::new();
+            for _ in 0..15 {
+                let ts = std::time::Instant::now();
+                fx_compose_frame(&mut run, t, 1.0, false, Some(dirty));
+                let c_ms = ts.elapsed().as_secs_f64() * 1000.0;
+                c_times.push(c_ms);
+                let dst = POINT { x: -30000 + dx0, y: -30000 + dy0 };
+                let src_p = POINT { x: dx0, y: dy0 };
+                let size = SIZE { cx: dx1 - dx0, cy: dy1 - dy0 };
+                let blend = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: 1 };
+                let _ = UpdateLayeredWindow(ulw, HDC(ptr::null_mut()), Some(&dst), Some(&size),
+                    run.dib_dc, Some(&src_p), COLORREF(0), Some(&blend), ULW_ALPHA);
+                times.push(ts.elapsed().as_secs_f64() * 1000.0);
+            }
+            times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            c_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let med = times[times.len() / 2];
+            let p90 = times[(times.len() as f32 * 0.9) as usize];
+            let c_med = c_times[c_times.len() / 2];
+            println!("[bench-prod] mode={} t={:4.0}ms dirty={}x{} compose_med={:.2}ms total_med={:.2}ms total_p90={:.2}ms ({:.0}fps)",
+                mode, t, dx1 - dx0, dy1 - dy0, c_med, med, p90, 1000.0 / med);
+        }
+    }
+    let _ = ShowWindow(ulw, SW_HIDE);
+    let _ = DestroyWindow(ulw);
+}
+
+unsafe fn fx_dump_offscreen(dir: &str) {
+    let _ = std::fs::create_dir_all(dir);
+    let w = 1360i32;
+    let h = 840i32;
+    let bbox = RECT { left: 0, top: 0, right: w, bottom: h };
+    let rc = RECT { left: 520, top: 150, right: 1280, bottom: 600 };
+    let src_x = 210.0f32;
+    let src_y = 470.0f32;
+
+    // 干净底图（点击那一刻的桌面壁纸 + 左侧已有一个深色终端窗）
+    let mut clean_px = vec![255u8; (w * h * 4) as usize];
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let o = (y * w as usize + x) * 4;
+            let v = 198.0 + 26.0 * ((x as f32 * 0.002 + y as f32 * 0.0015).sin()) + (y as f32 * 0.02).cos() * 5.0;
+            let vv = v.clamp(0.0, 255.0) as u8;
+            clean_px[o] = vv.wrapping_add(3);
+            clean_px[o + 1] = vv.wrapping_add(2);
+            clean_px[o + 2] = vv;
+            clean_px[o + 3] = 255;
+        }
+    }
+    // 壁纸上放两块装饰色块，方便肉眼看清水波/玻璃透镜对背景的折射放大
+    fx_rr_solid(&mut clean_px, w, h, 980.0, 40.0, 260.0, 70.0, 12.0, (165, 175, 186), 1.0);
+    fx_rr_solid(&mut clean_px, w, h, 1080.0, 655.0, 210.0, 60.0, 12.0, (150, 158, 170), 1.0);
+    fx_rr_solid(&mut clean_px, w, h, 24.0, 620.0, 230.0, 150.0, 10.0, (58, 60, 66), 1.0);
+
+    // 模拟目标真窗口已经弹出来（亮紫色色块 + 斜纹），若没被干净底图盖住一眼就能看见
+    let mut live_px = clean_px.clone();
+    fx_rr_solid(&mut live_px, w, h, rc.left as f32, rc.top as f32,
+        (rc.right - rc.left) as f32, (rc.bottom - rc.top) as f32, 0.0, (208, 40, 168), 1.0);
+    for i in 0..18i32 {
+        fx_rr_solid(&mut live_px, w, h, rc.left as f32 + i as f32 * 48.0, rc.top as f32,
+            14.0, (rc.bottom - rc.top) as f32, 0.0, (255, 220, 60), 1.0);
+    }
+    fx_circle_stroke(&mut live_px, w, h, src_x, src_y, 14.0, 2.0, (20, 20, 24), 1.0);
+
+    let (src_img, sw, sh) = fx_mock_image();
+    let schedules: [(u8, &str, &[f32]); 4] = [
+        (1, "E_genie", &[0.0, 50.0, 130.0, 260.0, 380.0, 480.0, 559.0]),
+        (2, "F_spatial", &[0.0, 60.0, 150.0, 280.0, 420.0, 500.0, 559.0]),
+        (3, "I_origami", &[0.0, 40.0, 165.0, 270.0, 410.0, 510.0, 579.0]),
+        (4, "J_blinds", &[0.0, 40.0, 125.0, 205.0, 320.0, 450.0, 559.0]),
+    ];
+    for (mode, name, times) in schedules {
+        let (bits, mdc, bmp) = make_dib(w, h);
+        let mut run = FxRun {
+            mode,
+            hwnd: HWND(ptr::null_mut()),
+            preview: false,
+            src_x, src_y,
+            rc, win_rc: rc, bbox, w, h,
+            dib_dc: mdc, dib_bmp: bmp, dib_bits: bits,
+            src_img: src_img.clone(), sw, sh,
+            clean: Some(FxClean { x0: 0, y0: 0, w, h, px: clean_px.clone(), t0: now_s() }),
+            prev_dirty: None, dump_next: 0,
+            t0: now_s(),
+        };
+        let mut costs: Vec<String> = Vec::new();
+        let mut tmin = f64::MAX;
+        let mut tmax = 0.0f64;
+        let mut tsum = 0.0f64;
+        for (idx, &t_ms) in times.iter().enumerate() {
+            // 连续跑两次取第二次：排除首次冷缓存，模拟真实播放中的稳定帧耗时
+            fx_compose_frame(&mut run, t_ms, 1.0, true, None);
+            let ts = std::time::Instant::now();
+            fx_compose_frame(&mut run, t_ms, 1.0, true, None);
+            let cost = ts.elapsed().as_secs_f64() * 1000.0;
+            tmin = tmin.min(cost);
+            tmax = tmax.max(cost);
+            tsum += cost;
+            costs.push(format!("{:.1}", cost));
+
+            let buf = std::slice::from_raw_parts(run.dib_bits, (w * h * 4) as usize);
+            let mut out = live_px.clone();
+            // buf 已是预乘 BGRA：合成公式为 dst_out = src_premul + dst_bg * (1 - src_a)
+            for (d, s) in out.chunks_exact_mut(4).zip(buf.chunks_exact(4)) {
+                let sa = s[3] as u32;
+                let ia = 255 - sa;
+                if sa >= 254 {
+                    d[0] = s[0]; d[1] = s[1]; d[2] = s[2];
+                } else if sa > 0 {
+                    d[0] = (s[0] as u32 + (d[0] as u32 * ia) / 255).min(255) as u8;
+                    d[1] = (s[1] as u32 + (d[1] as u32 * ia) / 255).min(255) as u8;
+                    d[2] = (s[2] as u32 + (d[2] as u32 * ia) / 255).min(255) as u8;
+                }
+            }
+            let path = format!("{}\\{}_{}ms_{}.bmp", dir, name, t_ms as i32, idx);
+            save_bmp(&path, &out, w, h);
+        }
+        println!("[fx-dump] {} frames={} render ms min={:.2} avg={:.2} max={:.2} per=[{}]",
+            name, times.len(), tmin, tsum / times.len() as f64, tmax, costs.join(", "));
     }
 }
 
@@ -11249,17 +14457,69 @@ unsafe fn activate_window_action(it: &ItemEntry) -> &'static str {
 ///    （EnumWindows 扫全屏窗口）、`spawn_cmd`（CreateProcess）任一都可能上百毫秒，
 ///    同步跑在 UI 线程上 = 整圈冻住 —— 而 loading 动画**就在这条线程上画**，
 ///    自相矛盾：越慢越看不到动画（用户 2026-10-16：「点外环没有加载动效」）。
-fn run_action_async(kind: u8, target: String, hw: isize, relaunch: String, name: String) {
+fn run_action_async(kind: u8, target: String, hw: isize, relaunch: String, name: String,
+                    fx_mode: u8, fx_t0_bits: u64) {
     std::thread::spawn(move || {
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(
                 None,
                 windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
             );
+            let want_fx = fx_mode > 0;
+            let want_exe = if want_fx {
+                fx_target_want_exe(&target)
+            } else { None };
+            let mut before: Vec<isize> = Vec::new();
+            if want_fx {
+                enum_fx_windows(&mut before);
+            }
+            let fg_before = GetForegroundWindow();
+            let t_begin = now_s();
+            if want_fx {
+                // ① 先起独立 watch 线程注册 WinEvent 钩子并泵消息（out-of-context 钩子必须本线程泵消息），
+                //    等钩子确认就绪后再 launch —— 以前是先同步 launch 完再进 fx_watch_window 注册钩子，
+                //    ShellExecute/起进程动辄上百毫秒，窗口早就在桌面弹出来了才被收回，正是「先弹再收再动画」。
+                FX_HOOK_READY.store(false, Ordering::SeqCst);
+                FX_TARGET_PID.store(0, Ordering::SeqCst);
+                let target_w = target.clone();
+                let we = want_exe.clone();
+                let fg_v = fg_before.0 as isize; // HWND 内部裸指针非 Send，跨线程传 isize 后重建
+                let watch_handle = std::thread::spawn(move || unsafe {
+                    let fg_hw = HWND(fg_v as *mut c_void);
+                    fx_watch_window(&target_w, kind, we.as_deref(), fg_hw, &before, t_begin, fx_t0_bits)
+                });
+                let tw = now_s();
+                while !FX_HOOK_READY.load(Ordering::Acquire) && now_s() - tw < 0.15 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                // ② 执行启动：能 CreateProcess 的直接 SW_HIDE 生而隐藏（PID 已在 spawn 内即时发布给钩子/watch）
+                if kind == LOAD_KIND_WINDOW {
+                    let it = ItemEntry {
+                        name: name.clone(),
+                        target: target.clone(),
+                        icon: None,
+                        color: None,
+                        kind: 1,
+                        relaunch: relaunch.clone(),
+                        live_hwnd: hw,
+                    };
+                    let r = activate_window_action(&it);
+                    wlog(&format!("click {} name={} hw={:#x}", r, it.name, it.live_hwnd));
+                } else {
+                    let _ = launch_for_fx(&target);
+                }
+                // ③ 等 watch 接管结果：命中则已投递 WM_APP_OPENFX；超时/最大化/取消则 watch 已负责 unpark
+                let ok = watch_handle.join().unwrap_or(false);
+                if !ok {
+                    fx_unpark_all();
+                    post(WM_APP_LAUNCHED, 0, 0);
+                }
+                return;
+            }
             if kind == LOAD_KIND_WINDOW {
                 let it = ItemEntry {
                     name,
-                    target,
+                    target: target.clone(),
                     icon: None,
                     color: None,
                     kind: 1,
@@ -11274,6 +14534,676 @@ fn run_action_async(kind: u8, target: String, hw: isize, relaunch: String, name:
             post(WM_APP_LAUNCHED, 0, 0);
         }
     });
+}
+
+/// 后台线程收集够格的候选应用窗口（带尺寸下限，避开小浮窗/工具窗）。
+fn enum_fx_windows(out: &mut Vec<isize>) {
+    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+        // 最小化中的已存在窗口也计入 before：还原已最小化窗口直接置前即可，别「还原弹出来→收回→再飞」
+        if !IsIconic(hwnd).as_bool() && is_app_window(hwnd) {
+            let mut r = RECT::default();
+            if GetWindowRect(hwnd, &mut r).is_ok()
+                && r.right - r.left >= 140 && r.bottom - r.top >= 90
+            {
+                let v = &mut *(lp.0 as *mut Vec<isize>);
+                v.push(hwnd.0 as isize);
+            }
+        }
+        BOOL(1)
+    }
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(out as *mut Vec<isize> as isize));
+    }
+}
+
+/// 启动后在后台等新窗口出现（或已开应用被切到前台），找到并稍稳 85ms 后投递 `WM_APP_OPENFX`。
+/// 超时返回 false，由调用方走普通 `WM_APP_LAUNCHED` 收菜单，绝不无限挂着。
+/// 在窗口已停靠到屏幕外的状态下做一次 PrintWindow 抓取（不重试、不睡线程、不走 BitBlt），
+/// 供 watch 线程对「刚 Show 还没画首帧」的窗口做高频轻量重试。
+unsafe fn fx_capture_parked_once(hwnd: HWND, rc_vis: &RECT) -> Option<(Vec<u8>, i32, i32)> {
+    use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+    let vw = rc_vis.right - rc_vis.left;
+    let vh = rc_vis.bottom - rc_vis.top;
+    if vw < 40 || vh < 40 || vw > 12000 || vh > 12000 {
+        return None;
+    }
+    let mut wr = RECT::default();
+    let has_wr = GetWindowRect(hwnd, &mut wr).is_ok();
+    let ww = if has_wr { (wr.right - wr.left).max(vw) } else { vw };
+    let wh = if has_wr { (wr.bottom - wr.top).max(vh) } else { vh };
+    if ww <= 0 || wh <= 0 {
+        return None;
+    }
+    let (bits, mdc, bmp) = make_dib(ww, wh);
+    if bits.is_null() || mdc.is_invalid() || bmp.is_invalid() {
+        if !mdc.is_invalid() { let _ = DeleteDC(mdc); }
+        if !bmp.is_invalid() { let _ = DeleteObject(HGDIOBJ(bmp.0)); }
+        return None;
+    }
+    let ok = PrintWindow(hwnd, mdc, PRINT_WINDOW_FLAGS(2)).as_bool();
+    let mut found = None;
+    if ok {
+        let ox = if has_wr { (rc_vis.left - wr.left).clamp(0, (ww - 1).max(0)) } else { 0 };
+        let oy = if has_wr { (rc_vis.top - wr.top).clamp(0, (wh - 1).max(0)) } else { 0 };
+        let cw = vw.min(ww - ox);
+        let ch = vh.min(wh - oy);
+        let mut px = vec![0u8; (cw.max(0) * ch.max(0) * 4) as usize];
+        let raw = std::slice::from_raw_parts(bits, (ww * wh * 4) as usize);
+        for r in 0..ch.max(0) as usize {
+            let s_off = ((oy as usize + r) * ww as usize + ox as usize) * 4;
+            let d_off = r * cw as usize * 4;
+            let n = cw.max(0) as usize * 4;
+            if s_off + n <= raw.len() && d_off + n <= px.len() {
+                px[d_off..d_off + n].copy_from_slice(&raw[s_off..s_off + n]);
+            }
+        }
+        for c in px.chunks_exact_mut(4) { c[3] = 255; }
+        if cw >= 40 && ch >= 40 && fx_img_has_content(&px) {
+            found = Some((px, cw, ch));
+        }
+    }
+    let _ = DeleteObject(HGDIOBJ(bmp.0));
+    let _ = DeleteDC(mdc);
+    found
+}
+
+struct FxCapShared {
+    gen: u64,
+    /// 已完成且内容非空的抓帧结果队列：所有在途请求各自入队（不再只收「最新 req_seq」，
+    /// 否则多个候选并发抓帧时先完成的合法结果会被后来的请求序号顶掉丢弃）。
+    results: Vec<(isize, Vec<u8>, i32, i32)>,
+    /// 正在执行 PrintWindow 的 HWND 集合：同一窗口绝不并发堆叠 PrintWindow，不同候选可并行。
+    inflight: std::collections::HashSet<isize>,
+}
+fn fx_cap_cell() -> &'static std::sync::Mutex<FxCapShared> {
+    static CELL: std::sync::OnceLock<std::sync::Mutex<FxCapShared>> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| std::sync::Mutex::new(FxCapShared {
+        gen: 0,
+        results: Vec::new(),
+        inflight: std::collections::HashSet::new(),
+    }))
+}
+static FX_CAP_GEN: AtomicU64 = AtomicU64::new(1);
+/// 每次抓帧尝试独立起短命线程执行 PrintWindow：即便某个应用首帧卡死导致 PrintWindow 长时间不返回，
+/// 也绝不会堵死后续其它窗口或重试的抓帧（watch 线程本身零阻塞，超时即 unpark 放回原位）。
+static FX_CAP_INFLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn fx_spawn_cap_attempt(cap_gen: u64, hv: isize) {
+    // 入队占位与去重在锁内原子完成，防同一候选被连续两轮 tick 重复派发
+    {
+        let mut c = match fx_cap_cell().lock() {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        if c.gen != cap_gen || c.inflight.contains(&hv) || c.inflight.len() >= 4 {
+            return;
+        }
+        c.inflight.insert(hv);
+    }
+    FX_CAP_INFLIGHT.fetch_add(1, Ordering::Relaxed);
+    std::thread::spawn(move || {
+        struct CapGuard;
+        impl Drop for CapGuard {
+            fn drop(&mut self) {
+                FX_CAP_INFLIGHT.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        let _guard = CapGuard;
+        let hwnd = HWND(hv as *mut c_void);
+        let t_cap0 = now_s();
+        let mut fail_why = String::new();
+        let res = unsafe {
+            if !IsWindow(hwnd).as_bool() {
+                fail_why = "dead".into();
+                None
+            } else {
+                let mut cur_wr = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut cur_wr);
+                let cur_vis = fx_frame_rect(hwnd).unwrap_or(cur_wr);
+                let r = fx_capture_parked_once(hwnd, &cur_vis);
+                if r.is_none() {
+                    fail_why = format!("pw_or_blank cur_pos=({},{}) vis=({},{},{},{})",
+                        cur_wr.left, cur_wr.top, cur_vis.left, cur_vis.top, cur_vis.right, cur_vis.bottom);
+                }
+                r
+            }
+        };
+        let cap_ms = (now_s() - t_cap0) * 1000.0;
+        if res.is_none() || cap_ms > 80.0 {
+            fx_log(&format!("cap try hwnd={:#x} ok={} cost={:.1}ms {}", hv, res.is_some() as u8, cap_ms, fail_why));
+        }
+        if let Ok(mut c) = fx_cap_cell().lock() {
+            if c.gen == cap_gen {
+                c.inflight.remove(&hv);
+                if let Some((px, w0, h0)) = res {
+                    if c.results.len() >= 16 {
+                        c.results.remove(0);
+                    }
+                    c.results.push((hv, px, w0, h0));
+                }
+            }
+        }
+    });
+}
+
+struct FxPendingWin {
+    hwnd: HWND,
+    home_win: RECT, // 停靠前的外框矩形（GetWindowRect 坐标系），用于恢复原位
+    border_dx: i32, // 视觉外框相对外框的偏移（通常 +7px 隐形边框）
+    border_dy: i32,
+    since: f64,
+    shown_offscreen: bool, // 是否已在屏幕外调用过 ShowWindow(SW_SHOWNOACTIVATE)
+}
+
+/// 枚举某个目标进程的所有顶层「主窗口相」窗口（包含尚未可见的 SW_HIDE 窗口）。
+/// 只看 PID + 窗口样式（不查 exe、不查 DWM），全程微秒级，专供隐藏启动后的精准接管。
+unsafe fn fx_enum_pid_main_windows(pid: u32) -> Vec<isize> {
+    struct Ctx { pid: u32, out: Vec<isize> }
+    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let ctx = &mut *(lp.0 as *mut Ctx);
+        let mut p = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut p));
+        if p != ctx.pid || IsIconic(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        // GW_OWNER：有属主的弹出对话框/工具浮窗不当主窗口
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindow, GW_OWNER, GWL_EXSTYLE, GWL_STYLE};
+        if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
+            if !owner.is_invalid() {
+                return BOOL(1);
+            }
+        }
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let exstyle = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (style & 0x40000000) != 0 { return BOOL(1); } // WS_CHILD
+        if (exstyle & 0x80) != 0 { return BOOL(1); } // WS_EX_TOOLWINDOW
+        // 下拉框/输入法/工具提示等无标题辅助窗口一律不当主窗口（ComboLBox 同 PID 且无属主，极易误中）
+        if GetWindowTextLengthW(hwnd) == 0 {
+            return BOOL(1);
+        }
+        let c = window_class(hwnd);
+        if matches!(c.as_str(), "ComboLBox" | "ComboLBox32" | "tooltips_class32" | "SysShadow" | "IME" | "MSCTFIME UI") {
+            return BOOL(1);
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r).is_ok() && r.right - r.left >= 200 && r.bottom - r.top >= 140 {
+            ctx.out.push(hwnd.0 as isize);
+        }
+        BOOL(1)
+    }
+    let mut ctx = Ctx { pid, out: Vec::new() };
+    let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
+    ctx.out
+}
+
+unsafe fn fx_watch_window(target: &str, kind: u8, want_exe: Option<&str>, fg_before: HWND,
+                          before: &[isize], t_begin: f64, fx_t0_bits: u64) -> bool {
+    use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
+    // watch 线程独立把定时器精度提到 1ms：否则默认 15.6ms 节拍下 Sleep(2) 实际睡 15.6ms，re-park 慢半拍
+    timeBeginPeriod(1);
+    let deadline = (t_begin + 2.75).min(loading_t0_from_bits(fx_t0_bits) + 2.85);
+    FX_HOOK_READY.store(false, Ordering::SeqCst);
+    if let Ok(mut s) = fx_ignore_hwnds().lock() {
+        s.clear();
+    }
+    let all_before_set = fx_all_top_hwnds_set();
+    if let Ok(mut cfg) = fx_hook_cell().lock() {
+        cfg.want_exe = want_exe.map(|s| s.to_string());
+        cfg.before = before.to_vec();
+        cfg.all_before = all_before_set.clone();
+        cfg.cands.clear();
+    }
+    if let Ok(mut w) = fx_want_exe_cell().lock() {
+        *w = want_exe.map(|s| s.to_ascii_lowercase());
+    }
+    let hk_show = SetWinEventHook(0x8002, 0x8002,
+        windows::Win32::Foundation::HMODULE(ptr::null_mut()),
+        Some(fx_win_ev_proc), 0, 0, 0x0002);
+    let hk_create = SetWinEventHook(0x8000, 0x8000,
+        windows::Win32::Foundation::HMODULE(ptr::null_mut()),
+        Some(fx_win_ev_proc), 0, 0, 0x0002);
+    let hk_loc = SetWinEventHook(0x800B, 0x800B,
+        windows::Win32::Foundation::HMODULE(ptr::null_mut()),
+        Some(fx_win_ev_proc), 0, 0, 0x0002);
+    FX_HOOK_ARM.store(true, Ordering::Release);
+    if let Ok(mut s) = fx_pid_set().lock() {
+        s.clear();
+    }
+    // 独立进程追踪线程：把点击后新出现的同名 want_exe 进程（含壳程序拉起的子进程）加入精准截停集合
+    let fx_track_stop = std::sync::Arc::new(AtomicBool::new(false));
+    let fx_tracker = want_exe.map(|we| {
+        let we = we.to_string();
+        let stop = fx_track_stop.clone();
+        std::thread::spawn(move || {
+            let baseline: std::collections::HashSet<u32> = fx_pids_of_exe(&we).into_iter().collect();
+            while !stop.load(Ordering::Acquire) {
+                for p in fx_pids_of_exe(&we) {
+                    if !baseline.contains(&p) {
+                        if let Ok(mut s) = fx_pid_set().lock() { s.insert(p); }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        })
+    });
+    // 超轻量快速预停线程（2ms 周期）：专门追「无视 SW_HIDE 直接可见建窗」的应用（如 Win11 记事本）。
+    // 在钩子异步通知送达之前就把新窗口移出屏幕，消除 25~60ms 的桌面裸奔窗口期。
+    if let Ok(mut bp) = fx_before_pids().lock() {
+        *bp = fx_all_pids();
+    }
+    let fast_stop = fx_track_stop.clone();
+    let own_pid = std::process::id();
+    let fx_fast_thread = std::thread::spawn(move || {
+        timeBeginPeriod(1);
+        let mut seen = std::collections::HashSet::new();
+        unsafe { fx_fast_park_once(&mut seen, own_pid, true); }
+        while !fast_stop.load(Ordering::Acquire) {
+            let found = unsafe { fx_fast_park_once(&mut seen, own_pid, false) };
+            if !found.is_empty() {
+                if let Ok(mut cfg) = fx_hook_cell().lock() {
+                    for (hv, wr) in found {
+                        if !cfg.cands.iter().any(|(h, _, _)| *h == hv) {
+                            cfg.cands.push((hv, wr, wr));
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        timeEndPeriod(1);
+    });
+    FX_HOOK_READY.store(true, Ordering::Release);
+
+    let mut last_poll = 0.0f64;
+    let mut last_pending_try = 0.0f64;
+    let mut result_ok = false;
+    let mut pending: Vec<FxPendingWin> = Vec::new();
+    let cap_gen = FX_CAP_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let mut rr_cursor: usize = 0;
+    let mut last_cap_spawn = 0.0f64;
+    if let Ok(mut c) = fx_cap_cell().lock() {
+        c.gen = cap_gen;
+        c.results.clear();
+        c.inflight.clear();
+    }
+
+    while now_s() < deadline {
+        // 1. 泵消息：WinEvent 回调依赖本线程消息循环触发
+        let mut msg = MSG::default();
+        while windows::Win32::UI::WindowsAndMessaging::PeekMessageW(
+            &mut msg, HWND(ptr::null_mut()), 0, 0,
+            windows::Win32::UI::WindowsAndMessaging::PM_REMOVE).as_bool()
+        {
+            let _ = windows::Win32::UI::WindowsAndMessaging::TranslateMessage(&msg);
+            let _ = DispatchMessageW(&msg);
+        }
+
+        // 2. 钩子回调里已停靠的窗口加入 pending（保持停靠，绝不因首帧空白而放回桌面裸奔）
+        let cands: Vec<(isize, RECT, RECT)> = match fx_hook_cell().lock() {
+            Ok(mut cfg) => std::mem::take(&mut cfg.cands),
+            Err(_) => Vec::new(),
+        };
+        for (hv, _rc_vis, wr) in cands {
+            let h = HWND(hv as *mut c_void);
+            if !IsWindow(h).as_bool() || IsIconic(h).as_bool() || fx_is_ignored(h) {
+                continue;
+            }
+            let mut cur_wr = RECT::default();
+            let has_cur = GetWindowRect(h, &mut cur_wr).is_ok();
+            let orig = fx_origin_rect(h);
+            // 落点优先级：首次停靠登记的原桌面矩形 > 当前桌面坐标 > 回调传入桌面矩形；绝不收 -10000 以下的停靠坐标
+            let home_opt = orig.or_else(|| if has_cur && cur_wr.left > -10000 { Some(cur_wr) }
+                else if wr.left > -10000 { Some(wr) } else { None });
+            let Some(home) = home_opt else {
+                // 拿不到合法桌面原坐标：绝不瞎移，按原可见性恢复并拉黑防乒乓
+                fx_mark_ignore(h);
+                fx_restore_parked(h, wr, true);
+                continue;
+            };
+            let rvis = fx_frame_rect(h).unwrap_or(home);
+            let (bdx, bdy) = (rvis.left - home.left, rvis.top - home.top);
+            fx_park_window(h, home);
+            if !pending.iter().any(|p| p.hwnd == h) {
+                pending.push(FxPendingWin { hwnd: h, home_win: home, border_dx: bdx, border_dy: bdy,
+                    since: now_s(), shown_offscreen: false });
+                last_cap_spawn = 0.0;
+            }
+        }
+
+        // 3. 对已停靠窗口的抓帧全部放到独立短命线程（PrintWindow 可能同步阻塞数秒，绝不卡 watch 线程）：
+        //    - watch 线程只非阻塞检查结果 + 超时 unpark（停靠预算 0.55s），绝不把窗口留在屏幕外过长时间；
+        //    - 窗口若自己挪回屏幕，watch 立即再停回屏幕外；
+        //    - 每次重试自增 req_seq，过期请求的迟到结果一律丢弃。
+        // 目标 PID 隐藏窗口主动扫描（每 4ms）：SW_HIDE 启动的主窗口一建出来就在隐藏态被抓到，
+        // 先移到 -20000 再在屏幕外点亮 —— 桌面从头到尾 0 帧见过它。
+        let tpid_now = FX_TARGET_PID.load(Ordering::Acquire);
+        if (tpid_now != 0 || want_exe.is_some()) && !result_ok && now_s() - last_pending_try >= 0.004 {
+            let mut tpids: Vec<u32> = fx_pid_set().lock().map(|s| s.iter().copied().collect()).unwrap_or_default();
+            if tpid_now != 0 && !tpids.contains(&tpid_now) { tpids.push(tpid_now); }
+            if let Some(we) = want_exe {
+                // 单实例应用（如 Win11 记事本）会在已存在的同名旧进程里新建主窗口，扫描全部同名进程 PID；
+                // 下方用 all_before_set 严格排除点击前已存在的一切 HWND，绝不碰旧窗口。
+                for p in fx_pids_of_exe(we) {
+                    if !tpids.contains(&p) { tpids.push(p); }
+                }
+            }
+            let mut found_wnds: Vec<isize> = Vec::new();
+            for p in tpids { found_wnds.extend(fx_enum_pid_main_windows(p)); }
+            for hv in found_wnds {
+                if pending.iter().any(|p| p.hwnd.0 as isize == hv) || before.contains(&hv) || all_before_set.contains(&hv) {
+                    continue;
+                }
+                let hw = HWND(hv as *mut c_void);
+                if !IsWindow(hw).as_bool() || fx_is_ignored(hw) || fx_is_helper_top_window(hw) {
+                    continue;
+                }
+                if !fx_class_ok_for_target(want_exe, &window_class(hw)) {
+                    continue;
+                }
+                let mut wr = RECT::default();
+                if GetWindowRect(hw, &mut wr).is_err() || wr.left < -10000 {
+                    continue; // 已被钩子停到屏幕外的由 cands 通道接管
+                }
+                let rvis = fx_frame_rect(hw).unwrap_or(wr);
+                let vis_before = IsWindowVisible(hw).as_bool();
+                fx_park_window(hw, wr);
+                fx_log(&format!("pid-sweep parked hwnd={:#x} was_visible={} pos=({},{}) size={}x{}",
+                    hv, vis_before as u8, wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top));
+                pending.push(FxPendingWin {
+                    hwnd: hw, home_win: wr,
+                    border_dx: rvis.left - wr.left, border_dy: rvis.top - wr.top,
+                    since: now_s(), shown_offscreen: false,
+                });
+                last_cap_spawn = 0.0;
+            }
+        }
+
+        if !pending.is_empty() && now_s() - last_pending_try >= 0.0025 {
+            last_pending_try = now_s();
+            let ready: Vec<(isize, Vec<u8>, i32, i32)> = match fx_cap_cell().lock() {
+                Ok(mut c) => {
+                    if c.gen == cap_gen { std::mem::take(&mut c.results) } else { Vec::new() }
+                }
+                Err(_) => Vec::new(),
+            };
+            for (hv, px, w_img, h_img) in ready {
+                if result_ok { break; }
+                if let Some(idx) = pending.iter().position(|p| p.hwnd.0 as isize == hv) {
+                    let h = pending[idx].hwnd;
+                    let mut cur_wr = RECT::default();
+                    let _ = GetWindowRect(h, &mut cur_wr);
+                    if cur_wr.left <= -15000 {
+                        let vis_w2 = w_img.max(40);
+                        let vis_h2 = h_img.max(40);
+                        let vis_off_dx = (cur_wr.left - pending[idx].home_win.left);
+                        let _ = vis_off_dx;
+                        let cur_vis_p = fx_frame_rect(h).unwrap_or(cur_wr);
+                        let vis_dx = cur_vis_p.left - cur_wr.left;
+                        let vis_dy = cur_vis_p.top - cur_wr.top;
+                        // home_win 会在窗口自移时同步刷新（比 CREATE 时未稳定的初始 win_rc 更准），优先用它
+                        let orig_win = if pending[idx].home_win.left > -10000 { pending[idx].home_win }
+                            else { fx_origin_rect(h).unwrap_or(pending[idx].home_win) };
+                        let ol = if orig_win.left > -10000 { orig_win.left } else { 120 };
+                        let ot = if orig_win.top > -10000 { orig_win.top } else { 100 };
+                        let raw_restore = RECT {
+                            left: ol, top: ot,
+                            right: ol + (cur_wr.right - cur_wr.left),
+                            bottom: ot + (cur_wr.bottom - cur_wr.top),
+                        };
+                        let restore_win = fx_clamp_landing_rect(raw_restore);
+                        let final_vis = RECT {
+                            left: restore_win.left + vis_dx,
+                            top: restore_win.top + vis_dy,
+                            right: restore_win.left + vis_dx + vis_w2,
+                            bottom: restore_win.top + vis_dy + vis_h2,
+                        };
+                        if let Ok(mut slot) = fx_prepared_cell().lock() {
+                            *slot = Some(FxPrepared {
+                                hwnd: hv, rc: final_vis, win_rc: restore_win,
+                                src_img: px, sw: w_img, sh: h_img,
+                            });
+                        }
+                        result_ok = true;
+                        fx_log(&format!("watch parked capture hit hwnd={:#x} since_click={:.0}ms waited={:.0}ms size={}x{} restore_rc=({},{})-({},{})",
+                            hv, (now_s() - loading_t0_from_bits(fx_t0_bits)) * 1000.0,
+                            (now_s() - pending[idx].since) * 1000.0, w_img, h_img,
+                            final_vis.left, final_vis.top, final_vis.right, final_vis.bottom));
+                        post(WM_APP_OPENFX, hv as usize, fx_t0_bits as usize);
+                        pending.remove(idx);
+                        for p in pending.drain(..) {
+                            if IsWindow(p.hwnd).as_bool() {
+                                // 非选中窗口恢复接管前的可见性并加入黑名单，防止后续分支再抓它
+                                fx_mark_ignore(p.hwnd);
+                                let ow = fx_origin_rect(p.hwnd).unwrap_or(p.home_win);
+                                fx_restore_parked(p.hwnd, ow, true);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // pending 维护：销毁/最小化/最大化/超时放回桌面；自己跑回屏幕的再停回屏幕外
+            let mut i = 0;
+            while i < pending.len() {
+                let h = pending[i].hwnd;
+                if !IsWindow(h).as_bool() {
+                    pending.remove(i);
+                    continue;
+                }
+                if IsIconic(h).as_bool() {
+                    fx_mark_ignore(h);
+                    fx_unpark_hwnd_safe(h, fx_origin_rect(h).unwrap_or(pending[i].home_win));
+                    pending.remove(i);
+                    continue;
+                }
+                let mut cur_wr = RECT::default();
+                let _ = GetWindowRect(h, &mut cur_wr);
+                if cur_wr.left > -15000 {
+                    // 窗口自己挪回桌面：若它自己设定了新的桌面坐标（如 Explorer 建窗后再摆放到默认位置），
+                    // 同步刷新 home_win 与停靠表 win_rc，使动画落点与最终恢复位置都用最新桌面落点（绝不用 -20000 坐标）。
+                    fx_park_window(h, cur_wr);
+                    if cur_wr.left > -10000 {
+                        pending[i].home_win = cur_wr;
+                        if let Ok(mut list) = fx_parked_cell().lock() {
+                            if let Some(e) = list.iter_mut().find(|e| e.hwnd == h.0 as isize) {
+                                e.win_rc = cur_wr;
+                            }
+                        }
+                    } else if let Some(og) = fx_origin_rect(h) {
+                        pending[i].home_win = og;
+                    }
+                    fx_log(&format!("re-park self-moved window hwnd={:#x} to offscreen", h.0 as isize));
+                }
+                // 隐藏窗口必须在确认位于屏幕外之后才点亮，让它在 -20000 处画首帧（PrintWindow 才能抓到内容）。
+                // ⚠️ ShowWindow 会同步触发应用自身的「恢复上次位置/居中」逻辑（Win11 记事本就借此跳回 0,0），
+                // 所以 ShowWindow 返回后必须**立刻原地再移回 -20000**，中间绝不让出 CPU、不让 DWM 有帧可采。
+                if !IsWindowVisible(h).as_bool() {
+                    // 用异步 SWP_SHOWWINDOW 点亮（替代同步跨进程 ShowWindow，避免卡在目标 UI 线程首帧初始化上）
+                    let _ = SetWindowPos(h, HWND(ptr::null_mut()), -20000, -20000, 0, 0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
+                    if !pending[i].shown_offscreen {
+                        pending[i].shown_offscreen = true;
+                        fx_log(&format!("shown offscreen at -20000 hwnd={:#x}", h.0 as isize));
+                    }
+                }
+                if now_s() - pending[i].since > 1.5 {
+                    let cls = win_class_name(h);
+                    let was_orig_vis = fx_parked_cell().lock().ok()
+                        .and_then(|list| list.iter().find(|e| e.hwnd == h.0 as isize).map(|e| e.was_visible))
+                        .unwrap_or(true);
+                    fx_log(&format!("give up parked capture after 0.95s hwnd={:#x} cls={} orig_vis={} pos=({},{}) size={}x{}",
+                        h.0 as isize, cls, was_orig_vis as u8, cur_wr.left, cur_wr.top,
+                        cur_wr.right - cur_wr.left, cur_wr.bottom - cur_wr.top));
+                    fx_mark_ignore(h);
+                    // 恢复首次接管前的可见性（原本 SW_HIDE 隐藏启动的辅助窗口回到隐藏，绝不白闪到桌面）
+                    let ow = fx_origin_rect(h).unwrap_or(pending[i].home_win);
+                    fx_restore_parked(h, ow, was_orig_vis);
+                    pending.remove(i);
+                    continue;
+                }
+                i += 1;
+            }
+
+            // 候选轮转抓帧（不再死盯 pending.first()）：每 12ms 挑下一个「未在抓帧中」的候选发起尝试，
+            // 最多同时 4 个不同 HWND 在途 PrintWindow（同一 HWND 由 inflight 集合去重绝不并发叠加），
+            // 谁先有非空有效内容谁胜出；某候选不出帧/卡住只影响它自己，不拖垮其余候选。
+            if !result_ok && !pending.is_empty() && now_s() - last_cap_spawn >= 0.012 {
+                last_cap_spawn = now_s();
+                let n = pending.len();
+                let mut pick: Option<isize> = None;
+                for off in 0..n {
+                    let idx = (rr_cursor + off) % n;
+                    let cand = pending[idx].hwnd;
+                    let chv = cand.0 as isize;
+                    if !IsWindow(cand).as_bool() || fx_is_ignored(cand) {
+                        continue;
+                    }
+                    let busy = fx_cap_cell().lock().map(|c| c.inflight.contains(&chv)).unwrap_or(true);
+                    if !busy {
+                        pick = Some(chv);
+                        rr_cursor = (idx + 1) % n;
+                        break;
+                    }
+                }
+                if let Some(chv) = pick {
+                    fx_spawn_cap_attempt(cap_gen, chv);
+                }
+            }
+        }
+        if result_ok {
+            break;
+        }
+
+        // 4. 轮询兜底（每 25ms）：钩子漏掉的窗口一旦发现先在原地立刻停靠再抓帧，全程不在桌面裸奔
+        let now = now_s();
+        if now - last_poll >= 0.012 {
+            last_poll = now;
+            let elapsed = now - t_begin;
+            let mut cur: Vec<isize> = Vec::new();
+            enum_fx_windows(&mut cur);
+            let mut best: Option<(i64, bool, HWND)> = None;
+            for hv in cur {
+                if before.contains(&hv) || all_before_set.contains(&hv) || pending.iter().any(|p| p.hwnd.0 as isize == hv) {
+                    continue;
+                }
+                let hw = HWND(hv as *mut c_void);
+                if fx_is_ignored(hw) {
+                    continue;
+                }
+                let mut r = RECT::default();
+                if GetWindowRect(hw, &mut r).is_err() || r.left < -10000 {
+                    continue;
+                }
+                if (r.right - r.left) < 200 || (r.bottom - r.top) < 140 || !is_app_window(hw) || IsIconic(hw).as_bool() {
+                    continue;
+                }
+                if !fx_class_ok_for_target(want_exe, &window_class(hw)) {
+                    continue;
+                }
+                let area = ((r.right - r.left) * (r.bottom - r.top)) as i64;
+                let mut matches_exe = false;
+                if let Some(we) = want_exe {
+                    if let Some(p) = window_exe(hw) {
+                        let base = p.rsplit(['\\', '/']).next().unwrap_or(&p).to_ascii_lowercase();
+                        if base == we { matches_exe = true; }
+                    }
+                }
+                if want_exe.is_some() && !matches_exe && elapsed < 0.55 {
+                    continue;
+                }
+                let score = area + if matches_exe { 500_000_000 } else { 0 };
+                if best.map(|(s, _, _)| score > s).unwrap_or(true) {
+                    best = Some((score, matches_exe, hw));
+                }
+            }
+            if let Some((_, _, hw)) = best {
+                let mut wr = RECT::default();
+                let _ = GetWindowRect(hw, &mut wr);
+                let rvis = fx_frame_rect(hw).unwrap_or(wr);
+                let (bdx, bdy) = (rvis.left - wr.left, rvis.top - wr.top);
+                fx_park_window(hw, wr);
+                fx_log(&format!("watch poll parked hwnd={:#x} at ({},{}) size={}x{}",
+                    hw.0 as isize, wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top));
+                pending.push(FxPendingWin { hwnd: hw, home_win: wr, border_dx: bdx, border_dy: bdy,
+                    since: now_s(), shown_offscreen: false });
+                last_cap_spawn = 0.0;
+            } else if pending.is_empty() {
+                // 新窗口被置前（fg 分支）：绝不抓点击前就在桌面可见的旧窗口（before 列表），
+                // 否则已打开的软件/用户正在用的窗口会被「收回再飞」
+                let fg = GetForegroundWindow();
+                if !fg.is_invalid() && !fx_is_ignored(fg) && !before.contains(&(fg.0 as isize))
+                    && !all_before_set.contains(&(fg.0 as isize)) && !fx_is_helper_top_window(fg)
+                    && is_app_window(fg) && !IsZoomed(fg).as_bool()
+                    && fg != fg_before
+                    && IsWindowVisible(fg).as_bool() && !IsIconic(fg).as_bool()
+                {
+                    let mut ok = false;
+                    if let Some(we) = want_exe {
+                        if let Some(p) = window_exe(fg) {
+                            let base = p.rsplit(['\\', '/']).next().unwrap_or(&p).to_ascii_lowercase();
+                            ok = base == we;
+                        }
+                    } else if fg != fg_before {
+                        ok = true;
+                    }
+                    if ok {
+                        let mut wr = RECT::default();
+                        let _ = GetWindowRect(fg, &mut wr);
+                        if wr.left < -10000 { continue; }
+                        let rvis = fx_frame_rect(fg).unwrap_or(wr);
+                        let (bdx, bdy) = (rvis.left - wr.left, rvis.top - wr.top);
+                        fx_park_window(fg, wr);
+                        fx_log(&format!("watch fg parked existing window hwnd={:#x}", fg.0 as isize));
+                        pending.push(FxPendingWin { hwnd: fg, home_win: wr, border_dx: bdx, border_dy: bdy,
+                            since: now_s(), shown_offscreen: false });
+                        last_cap_spawn = 0.0;
+                    }
+                }
+            }
+        }
+
+        fx_unpark_stale();
+        let _ = target;
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+
+    fx_track_stop.store(true, Ordering::Release);
+    let _ = fx_fast_thread.join();
+    if let Some(h) = fx_tracker {
+        let _ = h.join();
+    }
+    FX_HOOK_ARM.store(false, Ordering::Release);
+    FX_HOOK_READY.store(false, Ordering::Release);
+    FX_TARGET_PID.store(0, Ordering::SeqCst);
+    if let Ok(mut w) = fx_want_exe_cell().lock() { *w = None; }
+    if let Ok(mut s) = fx_pid_set().lock() { s.clear(); }
+    if let Ok(mut s) = fx_ignore_hwnds().lock() { s.clear(); }
+    FX_CAP_GEN.fetch_add(1, Ordering::SeqCst);
+    if let Ok(mut c) = fx_cap_cell().lock() {
+        c.gen = FX_CAP_GEN.load(Ordering::SeqCst);
+        c.results.clear();
+    }
+    if !hk_show.is_invalid() {
+        let _ = UnhookWinEvent(hk_show);
+    }
+    if !hk_create.is_invalid() {
+        let _ = UnhookWinEvent(hk_create);
+    }
+    if !hk_loc.is_invalid() {
+        let _ = UnhookWinEvent(hk_loc);
+    }
+    if let Ok(mut cfg) = fx_hook_cell().lock() {
+        cfg.cands.clear();
+    }
+    if !result_ok {
+        fx_unpark_all();
+    }
+    timeEndPeriod(1);
+    result_ok
+}
+
+fn loading_t0_from_bits(b: u64) -> f64 {
+    f64::from_bits(b)
 }
 
 /// 三个跳动的点：**"在等"的通用画法**（外环段内、内环图标位置共用）。
@@ -11381,28 +15311,17 @@ fn commit(st: &mut State) {
             return;
         }
         if t == "@act:note" {
-            // 便签：和剪贴板一样先收轮盘（同一条理由 —— 要抓它下面的桌面做毛玻璃底）
-            unsafe {
-                close_menu_now(st);
-                open_note(st);
-            }
+            // 便签：先收轮盘再开卡；open_fx>0 时同样走屏幕外点亮 + 飞出打开（卡片毛玻璃底不拍进轮盘）
+            unsafe { open_card_action(st, 0); }
             return;
         }
         if t == "@act:search" {
-            unsafe {
-                close_menu_now(st);
-                open_search(st);
-            }
+            unsafe { open_card_action(st, 1); }
             return;
         }
         if t == "@act:clip" {
-            // 剪贴板卡片：**先立刻收起轮盘**（用户 2026-11-01：「打开粘贴板后就收起轮盘就行了」）。
-            // 不用淡出 —— ① 卡片要抓这一块桌面做毛玻璃底，轮盘还在屏幕上就会被拍进去；
-            // ② 卡片自己就是焦点，轮盘留着只会挡视线。
-            unsafe {
-                close_menu_now(st);
-                open_clip(st);
-            }
+            // 剪贴板卡片：打开即收轮盘；open_fx>0 时走飞出打开，再按一次 toggle 关闭仍立即收起
+            unsafe { open_card_action(st, 2); }
             return;
         }
     }
@@ -11426,9 +15345,11 @@ fn commit(st: &mut State) {
             if it.kind == 1 {
                 let (target, relaunch, name, hw) =
                     (it.target.clone(), it.relaunch.clone(), it.name.clone(), it.live_hwnd);
-                // 先派后台线程、再画 loading 帧：画一帧要几毫秒，不该排在真正启动前面
-                run_action_async(LOAD_KIND_WINDOW, target, hw, relaunch, name);
+                // 先设好 loading 状态与 loading_t0（WM_APP 是排队消息，后台再快也会等本轮消息处理完才投递处理），
+                // 把 loading_t0 一并交给后台做代次校验，避免旧一轮迟到消息触发新一轮动效。
                 start_loading(st, ai, ci, LOAD_KIND_WINDOW);
+                run_action_async(LOAD_KIND_WINDOW, target, hw, relaunch, name,
+                    st.open_fx, st.loading_t0.to_bits());
                 return;
             }
         }
@@ -11440,7 +15361,8 @@ fn commit(st: &mut State) {
     // 这里先挂上 loading 状态并**保持菜单可见**（宠物切「忙碌」、该段显示跳动的点），
     // 查完由 `WM_APP_LOADED` 收尾。
     if let Some((ai, ci, label, target)) = action.clone() {
-        if is_url(&target) && unsafe { !windows_of_class("Chrome_WidgetWin_1", true).is_empty() } {
+        // open_fx>0 时不走 switch_bg（它查完标签后在 WM_APP_LOADED 里直接 open_target，完全绕过飞出拦截钩子）
+        if st.open_fx == 0 && is_url(&target) && unsafe { !windows_of_class("Chrome_WidgetWin_1", true).is_empty() } {
             if let Some(cix) = ci {
                 // 先让后台线程去查/切标签，再画 loading 帧（同普通条目：别让画帧挡在启动前面）
                 st.loading_url = target.clone();
@@ -11459,8 +15381,9 @@ fn commit(st: &mut State) {
         // 先派后台线程、再画 loading 帧：画帧（实测 2~6ms，玻璃/高负载时更久）不排在真正启动前面。
         // 线程即使瞬间完成，`WM_APP_LAUNCHED` 也是排队消息，要等这里的 start_loading 设好状态才会被处理。
         println!("[*] 启动 · {label}");
-        run_action_async(LOAD_KIND_LAUNCH, target, 0, String::new(), String::new());
         start_loading(st, ai, ci.unwrap_or(LOADING_HUB), LOAD_KIND_LAUNCH);
+        run_action_async(LOAD_KIND_LAUNCH, target, 0, String::new(), String::new(),
+            st.open_fx, st.loading_t0.to_bits());
         return;
     }
 
@@ -13167,6 +17090,8 @@ unsafe fn read_persistent(st: &mut State) {
                 st.key_middle = v != "0";
             } else if let Some(v) = get("hover_name=") {
                 st.hover_name = v != "0";
+            } else if let Some(v) = get("open_fx=") {
+                st.open_fx = v.parse::<u8>().unwrap_or(1).min(4);
             } else if let Some(v) = get("ring_page=") {
                 st.ring_page = v != "0";
             } else if let Some(v) = get("glass=") {
@@ -15573,6 +19498,16 @@ unsafe fn draw_ring_content(st: &State, buf: &mut [u8], pal: &Pal,
     // ── 加载中：把名字换成**三个跳动的点** ──
     // 「在等」必须看得出来在动，否则用户只会觉得「点了没反应 / 卡住」。
     if loading {
+        if st.open_fx > 0 {
+            // 开启窗口动效时：外环段中心也画 04 轨道墨弧（替代三点）
+            let seg_mid = -half + chip_pad_l() + chip_icon() + chip_gap() + avail * 0.5;
+            let (ax, ay, _) = place(seg_mid, 0.0);
+            let tms = (now_s() - st.loading_t0) as f32 * 1000.0;
+            let rr = ((r_out - r_in) * 0.5) * 0.52;
+            draw_orbit_arc(buf, canvas(), canvas(), ax, ay, rr, tms, 1.2 * k(),
+                pal.ink, alpha, false);
+            return;
+        }
         let n = 3usize;
         let step = 7.0 * k() * KC;
         // 相位在 0..(2n-2) 之间来回（0,1,2,1,0,1,…）= 来回跳，比单向循环更像「在处理」
@@ -18678,6 +22613,7 @@ unsafe fn close_menu_now(st: &mut State) {
     if mh != 0 {
         let _ = KillTimer(HWND(mh as *mut c_void), TIMER_FRAME);
     }
+    FX_HOOK_ARM.store(false, Ordering::Release);
     let rh = RING_HWND.load(Ordering::Relaxed);
     if rh != 0 {
         let _ = ShowWindow(HWND(rh as *mut c_void), SW_HIDE);
@@ -20158,6 +24094,59 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             finish_loading(st);
             LRESULT(0)
         }
+        WM_APP_OPENFX => {
+            let st = state_of(hwnd);
+            // 迟到/过期消息（用户已 Esc 收菜单、或又点了别的条目）直接丢弃
+            let fresh = st.loading.is_some()
+                && l.0 as u64 == st.loading_t0.to_bits()
+                && st.open_fx > 0
+                && !st.hiding;
+            if fresh {
+                let target = HWND(w.0 as *mut c_void);
+                if !open_fx_begin(st, target) {
+                    fx_unpark_all(); // 若窗口已被停靠到屏幕外但条件不满足，立刻恢复原位
+                    finish_loading(st);
+                }
+            } else {
+                fx_log(&format!("OPENFX stale: loading={:?} l_t0={:.6} msg_t0={} mode={} hiding={} MENU_OPEN={}",
+                    st.loading, st.loading_t0, l.0 as u64, st.open_fx, st.hiding as u8,
+                    MENU_OPEN.load(Ordering::Relaxed) as u8));
+                fx_unpark_all(); // 消息过期（用户已 Esc 取消等）：停靠的窗口立即归位
+            }
+            LRESULT(0)
+        }
+        WM_APP_CARD_FX_LAND => {
+            // 飞出动画已把真窗恢复回桌面：若是内置卡片，刷新焦点看门狗时间戳并确保焦点在卡上，
+            // 防止「0.68s 飞行期消耗了 CARD_FG_GRACE」导致落地后下一轮 250ms timer 把卡误判为失焦关闭
+            let st = state_of(hwnd);
+            let hv = w.0 as isize;
+            let is_card = hv != 0 && (hv == CLIP_HWND.load(Ordering::SeqCst)
+                || hv == NOTE_HWND.load(Ordering::SeqCst)
+                || hv == SEARCH_HWND.load(Ordering::SeqCst));
+            if is_card {
+                let chw = HWND(hv as *mut c_void);
+                unsafe {
+                    let t = now_s();
+                    if hv == CLIP_HWND.load(Ordering::SeqCst) && st.cl_shown {
+                        st.cl_fg0 = t;
+                    } else if hv == NOTE_HWND.load(Ordering::SeqCst) && st.nt_shown {
+                        st.nt_fg0 = t;
+                    } else if hv == SEARCH_HWND.load(Ordering::SeqCst) && st.sr_shown {
+                        st.sr_fg0 = t;
+                        st.sr_open_at = t;
+                        st.sr_fg_retry = 0;
+                        st.sr_click_seq = LB_DOWN_SEQ.load(Ordering::Relaxed);
+                    }
+                    if IsWindowVisible(chw).as_bool() {
+                        focus_window(chw);
+                        if hv == SEARCH_HWND.load(Ordering::SeqCst) {
+                            st.sr_had_fg = GetForegroundWindow() == chw;
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_APP_UPDINFO => {
             let st = state_of(hwnd);
             let v = match w.0 as u32 {
@@ -20746,6 +24735,7 @@ WM_APP_DISMISS_FG => {
             LRESULT(0)
         }
         WM_DESTROY => {
+            fx_unpark_all();
             remove_tray_icon(hwnd);
             let _ = RemoveClipboardFormatListener(hwnd);
             let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE);
@@ -20949,6 +24939,10 @@ enum Ctl {
     GlassLive,
     /// 外观页「卡片缩放」：0 跟随系统 / 1 100% / 2 125% / 3 150%
     CardScale(usize),
+    /// 外观页「打开动效」：0 关闭 / 1 神灯 / 2 破屏 / 3 折纸 / 4 百叶
+    OpenFx(usize),
+    /// 外观页「打开动效」右侧的「预览效果」按钮
+    OpenFxPreview,
     /// 外观页「头像」：选择图片 / 恢复默认
     AvatarPick,
     AvatarReset,
@@ -21196,6 +25190,24 @@ const LOOK_AVATAR_LABEL_Y: i32 = LOOK_NAME_Y + 34 + ACT_GAP + 4;
 /// 外观页「卡片缩放」（便签/剪贴板卡片；手动兜底）
 const LOOK_CARD_LABEL_Y: i32 = LOOK_AVATAR_LABEL_Y + ACT_LABEL_H + ACT_GAP + ACT_CHIPS_H + ACT_GAP;
 const LOOK_CARD_Y: i32 = LOOK_CARD_LABEL_Y + ACT_LABEL_H + ACT_GAP;
+/// 外观页「打开动效」段（第五段，贴卡片缩放下面；chips 底 630，距 S_H 底还有 40px）
+const LOOK_FX_LABEL_Y: i32 = LOOK_CARD_Y + ACT_CHIPS_H + ACT_GAP;
+const LOOK_FX_Y: i32 = LOOK_FX_LABEL_Y + ACT_LABEL_H + ACT_GAP;
+fn look_fx_chip(i: usize) -> RECT {
+    let widths = [58, 78, 78, 78, 78];
+    let gap = 9;
+    let mut l = S_X0;
+    for w in widths.iter().take(i) {
+        l += *w + gap;
+    }
+    RECT { left: l, top: LOOK_FX_Y, right: l + widths[i], bottom: LOOK_FX_Y + ACT_CHIPS_H }
+}
+fn look_fx_preview_rect() -> RECT {
+    RECT { left: S_X1 - 92, top: LOOK_FX_LABEL_Y - 4, right: S_X1, bottom: LOOK_FX_LABEL_Y + 26 }
+}
+fn look_fx_tip_rect() -> RECT {
+    RECT { left: S_X0 + 88, top: LOOK_FX_LABEL_Y + 2, right: S_X0 + 106, bottom: LOOK_FX_LABEL_Y + 20 }
+}
 fn look_card_chip(i: usize) -> RECT {
     let widths = [108, 76, 76, 76];
     let gap = 10;
@@ -21372,6 +25384,7 @@ fn tip_lines(id: u8) -> &'static [&'static str] {
         10 => &["逐项滚动：滚轮一格移动一个应用。", "整页翻页：滚轮一格翻一屏（12 个）。"],
         11 => &["开着：单击结果行，右侧立即显示预览。", "关掉：单击只选中，双击或回车才打开文件。"],
         12 => &["关掉后轮盘上的「检索」图标一起消失。", "已经建好的文件索引不会删，再打开直接能用。"],
+        14 => &["窗口从被点图标处飞出（macOS 风格）。", "等待窗口时显示轨道墨弧；右侧按钮可预览当前效果。"],
         _ => &[],
     }
 }
@@ -21424,6 +25437,10 @@ fn tip_anchor(st: &State, id: u8) -> (i32, i32, bool) {
             // 关于页更新说明：气泡贴在说明整行下方，宽文案也能整块看到
             let r = about_notes_rect(st);
             (r.left, r.bottom + 4, false)
+        }
+        14 => {
+            let r = look_fx_tip_rect();
+            (r.left, r.bottom + 6, false)
         }
         _ => (0, 0, false),
     }
@@ -22695,6 +26712,24 @@ unsafe fn s_paint_look(st: &mut State, dc: HDC, pal: &Pal) {
         let on = st.card_scale_mode == modes[i];
         g_chip(dc, pal, r, on, card_labels[i], st.sf_body, hov(st, Ctl::CardScale(i)));
     }
+
+    // ── 打开动效：关闭 / 神灯 / 破屏 / 折纸 / 百叶 ──
+    let fy = LOOK_FX_LABEL_Y;
+    g_text(dc, "打开动效", RECT { left: S_X0, top: fy, right: S_X1 - 100, bottom: fy + ACT_LABEL_H },
+        pal.ink, st.sf_bold, false);
+    draw_tip_icon(st, dc, pal, look_fx_tip_rect(), 14);
+    {
+        let r = look_fx_preview_rect();
+        let hv = hov(st, Ctl::OpenFxPreview);
+        g_rrect(dc, r, 9, mixc(pal.paper, pal.ink, 0.05 + 0.06 * hv), Some(pal.edge), 2);
+        g_text(dc, "预览效果", r, pal.ink, st.sf_small, true);
+    }
+    let fx_labels = ["关闭", "神灯", "破屏", "折纸", "百叶"];
+    for i in 0..5usize {
+        let r = look_fx_chip(i);
+        let on = st.open_fx as usize == i;
+        g_chip(dc, pal, r, on, fx_labels[i], st.sf_body, hov(st, Ctl::OpenFx(i)));
+    }
 }
 
 unsafe fn s_paint_act(st: &mut State, dc: HDC, pal: &Pal) {
@@ -23440,6 +27475,17 @@ fn s_hit(st: &State, x: i32, y: i32) -> Ctl {
                     return Ctl::CardScale(i);
                 }
             }
+            if in_rect(look_fx_tip_rect(), x, y) {
+                return Ctl::Tip(14);
+            }
+            if in_rect(look_fx_preview_rect(), x, y) {
+                return Ctl::OpenFxPreview;
+            }
+            for i in 0..5usize {
+                if in_rect(look_fx_chip(i), x, y) {
+                    return Ctl::OpenFx(i);
+                }
+            }
         }
         1 => {
             for i in 0..4 {
@@ -24024,6 +28070,18 @@ unsafe fn s_click(st: &mut State, hwnd: HWND, x: i32, y: i32) {
                 // 轮盘/设置/卡片的画布与窗口尺寸都在启动阶段确定 → 重启应用
                 restart_app();
             }
+        }
+        Ctl::OpenFx(i) => {
+            let v = i.min(4) as u8;
+            st.open_fx = v;
+            save_settings(st);
+            // 选中某套动效立刻在桌面上播一遍预览（「关闭」只存设置不播）
+            if v != 0 {
+                open_fx_preview(st, hwnd);
+            }
+        }
+        Ctl::OpenFxPreview => {
+            open_fx_preview(st, hwnd);
         }
         Ctl::AvatarPick => {
             if let Some(p) = pick_avatar_file(hwnd) {
@@ -24774,6 +28832,7 @@ unsafe fn save_settings(st: &State) {
     out.push_str(&format!("key_middle={}\r\n", b(st.key_middle)));
     out.push_str(&format!("key_side={}\r\n", b(st.key_side)));
     out.push_str(&format!("hover_name={}\r\n", b(st.hover_name)));
+    out.push_str(&format!("open_fx={}\r\n", st.open_fx.min(4)));
     out.push_str(&format!("ring_page={}\r\n", b(st.ring_page)));
     out.push_str(&format!("glass={}\r\n", b(st.glass)));
     out.push_str(&format!("glass_live={}\r\n", b(st.glass_live)));
@@ -25585,6 +29644,8 @@ unsafe fn settings_dump(dir: &str, st: &mut State) {
         .chain([(3usize, 11u8, -1), (2, 12, -1), (2, 7, -1), (2, 8, -1)])
         // 外观页「录屏模式」的「?」
         .chain([(0usize, 9u8, -1)])
+        // 外观页「打开动效」的「?」
+        .chain([(0usize, 14u8, -1)])
         // 交互页的 4 个引导步骤也出图（离屏没法点按钮，直接置位核对）
         .chain([(1usize, 0u8, 0i32), (1, 0, 1), (1, 0, 2), (1, 0, 3)])
         // 关于页更新说明：模拟「有新版」+ hover 气泡，核对整行布局与全文气泡
@@ -29155,14 +33216,25 @@ unsafe fn open_clip(st: &mut State) {
         st.cl_x = (sw - card_win_w()) / 2;
         st.cl_y = (sh - card_win_h()) / 2;
     }
+    let card_fx = CARD_FX_OFFSCREEN.load(Ordering::SeqCst);
     let _ = SetWindowPos(hwnd, None, st.cl_x, st.cl_y, card_win_w(), card_win_h(), SWP_NOZORDER);
-    // 毛玻璃底：必须在 `SW_SHOW` **之前**抓（否则抓到自己那张卡）
+    // 毛玻璃底：必须在 `SW_SHOW` **之前**抓（否则抓到自己那张卡）；fx 模式下也按真实落点抓底
     clip_snap_bg(st, st.cl_x, st.cl_y);
-    let _ = ShowWindow(hwnd, SW_SHOW);
-    // ⚠️ 必须走 `focus_window`（挂前台线程输入队列），**不能**直接 `SetForegroundWindow`：
-    //    我们是后台进程，前台锁多半不让 —— 实测同一个探针两次跑，一次拿到前台一次没拿到。
-    //    拿不到焦点的代价是键盘整条废（搜索框收不到 `WM_CHAR`、Esc/1~6/Enter 全无反应）。
-    focus_window(hwnd);
+    if card_fx {
+        // 先移到 -20000 再点亮（SW_SHOWNOACTIVATE 不触发应用自定位），点亮后立即再钉一次位置
+        let _ = SetWindowPos(hwnd, None, -20000, -20000, 0, 0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        focus_window(hwnd);
+        let _ = SetWindowPos(hwnd, None, -20000, -20000, 0, 0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    } else {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        // ⚠️ 必须走 `focus_window`（挂前台线程输入队列），**不能**直接 `SetForegroundWindow`：
+        //    我们是后台进程，前台锁多半不让 —— 实测同一个探针两次跑，一次拿到前台一次没拿到。
+        //    拿不到焦点的代价是键盘整条废（搜索框收不到 `WM_CHAR`、Esc/1~6/Enter 全无反应）。
+        focus_window(hwnd);
+    }
     CLIP_LIVE.store(true, Ordering::SeqCst);
     let _ = SetTimer(hwnd, TIMER_CLIP_BLINK, 500, None);
     let _ = SetTimer(hwnd, TIMER_CARD_FG, 250, None);
@@ -32386,11 +36458,21 @@ unsafe fn open_note(st: &mut State) {
     let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
     st.nt_x = (sw - card_win_w()) / 2;
     st.nt_y = (sh - card_win_h()) / 2;
+    let card_fx = CARD_FX_OFFSCREEN.load(Ordering::SeqCst);
     let _ = SetWindowPos(hwnd, None, st.nt_x, st.nt_y, card_win_w(), card_win_h(), SWP_NOZORDER);
     // 毛玻璃底：必须在 `SW_SHOW` 之前抓（那时卡片还没显示，抓不到自己）
     clip_snap_bg(st, st.nt_x, st.nt_y);
-    let _ = ShowWindow(hwnd, SW_SHOW);
-    focus_window(hwnd);
+    if card_fx {
+        let _ = SetWindowPos(hwnd, None, -20000, -20000, 0, 0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        focus_window(hwnd);
+        let _ = SetWindowPos(hwnd, None, -20000, -20000, 0, 0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    } else {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        focus_window(hwnd);
+    }
     clip_log(&format!(
         "note open fg={} focus={}",
         GetForegroundWindow() == hwnd,
@@ -38693,14 +42775,25 @@ unsafe fn open_search(st: &mut State) {
     // ShowWindow 会同步激活我们的窗口，取晚了拿到的就是自己。
     let pf = GetForegroundWindow();
     st.sr_prev_fg = if pf == hwnd { 0 } else { pf.0 as isize };
-    let _ = ShowWindow(hwnd, SW_SHOW);
+    if CARD_FX_OFFSCREEN.load(Ordering::SeqCst) {
+        let _ = SetWindowPos(hwnd, None, -20000, -20000, 0, 0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        focus_window(hwnd);
+        let _ = SetWindowPos(hwnd, None, -20000, -20000, 0, 0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    } else {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+    }
     // ShowWindow 会同步派发 WM_ACTIVATE/WM_SHOWWINDOW，里面可能已经把卡关了；
     // 这时后面的 focus/渲染全都不该再跑（否则日志写「search open fg=true」而窗口其实是隐藏的）。
     if !st.sr_shown {
         clip_log("search open aborted (closed during ShowWindow)");
         return;
     }
-    focus_window(hwnd);
+    if !CARD_FX_OFFSCREEN.load(Ordering::SeqCst) {
+        focus_window(hwnd);
+    }
     st.sr_had_fg = GetForegroundWindow() == hwnd;
     clip_log(&format!(
         "search open fg={} focus={}",
@@ -43224,6 +47317,20 @@ fn main() {
             init_fonts(&mut st);
             settings_dump(&dir, &mut st);
         }
+        return;
+    }
+
+
+    // 诊断：大窗口/大包围盒下各阶段耗时（ULW 放在 (-30000,-30000) 屏幕外，不显示在桌面）
+    if args.len() >= 2 && args[1] == "--fx-bench" {
+        unsafe { fx_bench_offscreen(); }
+        return;
+    }
+
+    // 诊断：四套窗口打开动效关键帧离屏导出（纯内存合成到合成桌面，不建任何可见窗口）
+    if args.len() >= 2 && args[1] == "--fx-dump" {
+        let dir = args.get(2).cloned().unwrap_or_else(|| ".".into());
+        unsafe { fx_dump_offscreen(&dir) };
         return;
     }
 
